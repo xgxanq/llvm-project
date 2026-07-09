@@ -727,6 +727,7 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeAMDGPUTarget() {
   initializeGCNPreRAOptimizationsLegacyPass(*PR);
   initializeGCNPreRALongBranchRegLegacyPass(*PR);
   initializeGCNRewritePartialRegUsesLegacyPass(*PR);
+  initializeAMDGPURewriteMFMAFormLegacyPass(*PR);
   initializeGCNRegPressurePrinterPass(*PR);
   initializeAMDGPUPreloadKernArgPrologLegacyPass(*PR);
   initializeAMDGPUWaitSGPRHazardsLegacyPass(*PR);
@@ -1771,6 +1772,10 @@ void GCNPassConfig::addOptimizedRegAlloc() {
   // compilation time, so we only enable it from O2.
   if (TM->getOptLevel() > CodeGenOptLevel::Less)
     insertPass(&MachineSchedulerID, &SIFormMemoryClausesID);
+
+  // MFMA VGPR->AGPR rewrite pass, after MachineScheduler and pre-RA
+  // post-scheduler passes, so scheduling is not disturbed by the rewrite.
+  insertPass(&MachineSchedulerID, &AMDGPURewriteMFMAFormLegacyID);
 
   TargetPassConfig::addOptimizedRegAlloc();
 }

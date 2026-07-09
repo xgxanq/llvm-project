@@ -582,6 +582,10 @@ void initializeAMDGPUSetWavePriorityLegacyPass(PassRegistry &);
 void initializeGCNRewritePartialRegUsesLegacyPass(llvm::PassRegistry &);
 extern char &GCNRewritePartialRegUsesID;
 
+void initializeAMDGPURewriteMFMAFormLegacyPass(PassRegistry &);
+extern char &AMDGPURewriteMFMAFormLegacyID;
+FunctionPass *createAMDGPURewriteMFMAFormLegacyPass();
+
 void initializeAMDGPUWaitSGPRHazardsLegacyPass(PassRegistry &);
 extern char &AMDGPUWaitSGPRHazardsLegacyID;
 
