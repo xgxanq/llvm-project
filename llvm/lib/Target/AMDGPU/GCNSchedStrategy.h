@@ -440,6 +440,18 @@ private:
   // spilling.
   BitVector RegionsWithExcessArchVGPR;
 
+  // Closed-loop decision state (per-MBB granularity). MBBsWithExcessArchVGPR
+  // marks blocks that still spill; MBBPressure caches each block's committed
+  // max-pressure snapshot. A block's bit clears once a rewrite fits it under
+  // all three spill limits.
+  BitVector MBBsWithExcessArchVGPR;
+  SmallVector<GCNRegPressure, 8> MBBPressure;
+
+  // Spill thresholds, cached once per stage run.
+  unsigned ArchVGPRThreshold = 0;
+  unsigned AGPRThreshold = 0;
+  unsigned CombinedThreshold = 0;
+
   const SIInstrInfo *TII;
   const SIRegisterInfo *SRI;
 
@@ -492,8 +504,29 @@ private:
   bool hasUseRequiringVGPR(ArrayRef<SlotIndex> Src2ReachingDefs,
                            const SmallPtrSetImpl<MachineInstr *> &RewriteSet);
 
+  /// Compute the per-MBB max-spill pressure via an upward RP tracker. Reads
+  /// the current MRI regclass, so a speculative setRegClass is reflected
+  /// without an LIS reanalyze.
+  GCNRegPressure computeMBBMaxPressure(MachineBasicBlock &MBB);
+
+  /// Number of spilled vector regs for a pressure snapshot (three-dimensional
+  /// getVGPRSpills against the cached thresholds).
+  unsigned spillsOf(GCNRegPressure RP) const;
+
+  /// Speculatively reclassify one candidate's dst/src2 to AGPR form.
+  void speculativelyApplyOne(MachineInstr *MI);
+
+  /// Undo a speculative rewrite of one candidate.
+  void undoSpeculativeRewrite(MachineInstr *MI, unsigned OriginalOpcode);
+
+  /// Populate Src2NeedsVGPRCache for the committed candidate set (rewrite()
+  /// reads it). Must run while MRI is in the original VGPR state.
+  void computeSrc2NeedsVGPRCache(
+      ArrayRef<std::pair<MachineInstr *, unsigned>> Cands);
+
 public:
   bool initGCNSchedStage() override;
+  bool shouldRevertScheduling(unsigned WavesAfter) override;
 
   RewriteMFMAFormStage(GCNSchedStageID StageID, GCNScheduleDAGMILive &DAG)
       : GCNSchedStage(StageID, DAG) {}

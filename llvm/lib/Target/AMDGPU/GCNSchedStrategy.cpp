@@ -103,6 +103,27 @@ static cl::opt<bool> DisableRewriteMFMAFormSchedStage(
     "amdgpu-disable-rewrite-mfma-form-sched-stage", cl::Hidden,
     cl::desc("Disable rewrite mfma rewrite scheduling stage"), cl::init(true));
 
+// A region whose ArchVGPR pressure exceeds the addressable limit by less than
+// this percentage is treated as "the register allocator can absorb it" and its
+// spill estimate is not counted as a rewrite benefit.  Guards against rewriting
+// for spills that only exist in the scheduler's peak-pressure estimate but never
+// materialize after RA (e.g. pressure just grazing the limit).
+static cl::opt<unsigned> RewriteMFMAFormMinExcessPercent(
+    "amdgpu-rewrite-mfma-form-min-excess-percent", cl::Hidden, cl::init(10),
+    cl::desc("Min ArchVGPR over-limit percentage for an MFMA-form rewrite to "
+             "count a region's spill reduction as beneficial"));
+
+// When the combined (ArchVGPR+AGPR) pressure of the excess blocks is this many
+// registers below the combined limit, there is headroom to keep rewriting past
+// the point where spilling is relieved. Full rewrite can't overflow the shared
+// file here, and converting more MFMAs tends to free the scheduler to overlap
+// LDS traffic (fewer lgkmcnt waits) in the loop body. Above this headroom the
+// file is tight, so we keep the minimal "stop-when-relieved" policy.
+static cl::opt<unsigned> RewriteMFMAFormCombinedRoomMargin(
+    "amdgpu-rewrite-mfma-form-combined-room-margin", cl::Hidden, cl::init(40),
+    cl::desc("Combined-file headroom (regs) below which the MFMA rewrite keeps "
+             "converting past spill relief instead of stopping early"));
+
 namespace {
 
 struct VGPRThresholdParser : public cl::parser<unsigned> {
@@ -1385,35 +1406,233 @@ bool RewriteMFMAFormStage::initGCNSchedStage() {
   if (!ST.hasGFX90AInsts() || MFI.getMinWavesPerEU() > 1)
     return false;
 
-  RegionsWithExcessArchVGPR.resize(DAG.Regions.size());
-  RegionsWithExcessArchVGPR.reset();
-  for (unsigned Region = 0; Region < DAG.Regions.size(); Region++) {
-    GCNRegPressure PressureBefore = DAG.Pressure[Region];
-    if (PressureBefore.getArchVGPRNum() > ST.getAddressableNumArchVGPRs())
-      RegionsWithExcessArchVGPR[Region] = true;
-  }
-
-  if (RegionsWithExcessArchVGPR.none())
-    return false;
-
   TII = ST.getInstrInfo();
   SRI = ST.getRegisterInfo();
 
-  std::vector<std::pair<MachineInstr *, unsigned>> RewriteCands;
-  DenseMap<MachineBasicBlock *, std::set<Register>> CopyForUse;
-  SmallPtrSet<MachineInstr *, 8> CopyForDef;
+  // Closed-loop decision core (ported from the standalone AMDGPURewriteMFMAForm
+  // pass). Instead of rewriting every candidate at once and judging by an
+  // aggregate cost, we split candidates into connected components (by shared
+  // dst/src2 registers), speculatively apply them one component at a time,
+  // remeasure per-MBB spill pressure, and stop as soon as every excess block is
+  // relieved. This gives minimal-rewrite behavior: we rewrite only as much as
+  // is needed to remove the spilling, avoiding the over-rewrite that the
+  // open-loop cost model produced.
 
-  if (!initHeuristics(RewriteCands, CopyForUse, CopyForDef))
+  // --- Phase A: thresholds + per-MBB excess detection ---
+  std::pair<unsigned, unsigned> MaxVectorRegs =
+      ST.getMaxNumVectorRegs(MF.getFunction());
+  ArchVGPRThreshold = MaxVectorRegs.first;
+  AGPRThreshold = MaxVectorRegs.second;
+  CombinedThreshold = ST.getMaxNumVGPRs(MF);
+
+  unsigned NumMBBs = MF.getNumBlockIDs();
+  MBBPressure.assign(NumMBBs, GCNRegPressure());
+  MBBsWithExcessArchVGPR.resize(NumMBBs);
+  MBBsWithExcessArchVGPR.reset();
+
+  unsigned MarginSpills =
+      ArchVGPRThreshold * RewriteMFMAFormMinExcessPercent / 100;
+  for (MachineBasicBlock &MBB : MF) {
+    GCNRegPressure RP = computeMBBMaxPressure(MBB);
+    MBBPressure[MBB.getNumber()] = RP;
+    if (spillsOf(RP) <= MarginSpills)
+      continue;
+    // Only mark blocks that actually contain a rewrite candidate; excess coming
+    // from non-MFMA code cannot be relieved by this rewrite and would keep
+    // MBBsWithExcessArchVGPR.none() from ever holding.
+    bool HasCandidate = llvm::any_of(
+        MBB, [&](MachineInstr &MI) { return isRewriteCandidate(&MI); });
+    if (HasCandidate)
+      MBBsWithExcessArchVGPR[MBB.getNumber()] = true;
+  }
+
+  if (MBBsWithExcessArchVGPR.none())
     return false;
 
-  int64_t Cost = getRewriteCost(RewriteCands, CopyForUse, CopyForDef);
+  LLVM_DEBUG(dbgs() << "[MFMAStage] " << MBBsWithExcessArchVGPR.count()
+                    << " MBB(s) with excess spills\n");
 
-  // If we haven't found the beneficial conditions, prefer the VGPR form which
-  // may result in less cross RC copies.
-  if (Cost > 0)
+  // --- Phase B: collect candidates ---
+  std::vector<std::pair<MachineInstr *, unsigned>> AllCands;
+  for (MachineBasicBlock &MBB : MF)
+    for (MachineInstr &MI : MBB)
+      if (isRewriteCandidate(&MI))
+        AllCands.push_back({&MI, MI.getOpcode()});
+
+  unsigned N = AllCands.size();
+  if (N == 0)
     return false;
 
-  return rewrite(RewriteCands);
+  LLVM_DEBUG({
+    DenseMap<unsigned, unsigned> PerBB;
+    for (auto &[MI, Op] : AllCands)
+      PerBB[MI->getParent()->getNumber()]++;
+    dbgs() << "[MFMAStage] " << N << " candidate(s):";
+    for (auto &[BB, Cnt] : PerBB)
+      dbgs() << " BB#" << BB << "=" << Cnt;
+    dbgs() << "\n";
+  });
+
+  // --- Phase C: union-find connected components ---
+  std::vector<unsigned> UF(N);
+  for (unsigned I = 0; I < N; ++I)
+    UF[I] = I;
+  auto Find = [&](unsigned X) -> unsigned {
+    while (UF[X] != X) {
+      UF[X] = UF[UF[X]];
+      X = UF[X];
+    }
+    return X;
+  };
+  auto Unite = [&](unsigned A, unsigned B) {
+    A = Find(A);
+    B = Find(B);
+    if (A != B)
+      UF[A] = B;
+  };
+
+  DenseMap<Register, unsigned> DstOwner;
+  DenseMap<Register, SmallVector<unsigned, 4>> Src2Users;
+  for (unsigned I = 0; I < N; ++I) {
+    MachineInstr *MI = AllCands[I].first;
+    Register Dst = MI->getOperand(0).getReg();
+    if (MachineOperand *S2 = TII->getNamedOperand(*MI, AMDGPU::OpName::src2)) {
+      if (S2->isReg()) {
+        Register Src2Reg = S2->getReg();
+        if (auto It = DstOwner.find(Src2Reg); It != DstOwner.end())
+          Unite(I, It->second);
+        for (unsigned J : Src2Users[Src2Reg])
+          Unite(I, J);
+        Src2Users[Src2Reg].push_back(I);
+      }
+    }
+    for (unsigned J : Src2Users[Dst])
+      Unite(I, J);
+    DstOwner.try_emplace(Dst, I);
+  }
+
+  DenseMap<unsigned, SmallVector<unsigned, 8>> CompMap;
+  for (unsigned I = 0; I < N; ++I)
+    CompMap[Find(I)].push_back(I);
+
+  SmallVector<unsigned, 16> CompRoots;
+  CompRoots.reserve(CompMap.size());
+  for (auto &[Root, Members] : CompMap)
+    CompRoots.push_back(Root);
+  llvm::sort(CompRoots, [&](unsigned A, unsigned B) {
+    return CompMap[A].front() < CompMap[B].front();
+  });
+
+  // Decide whether the combined file has enough headroom to keep rewriting past
+  // spill relief. Take the tightest (max) combined pressure among excess blocks:
+  // if even that leaves more than the margin below the combined limit, full
+  // rewrite cannot overflow the shared file, so we prefer converting more MFMAs
+  // (helps the scheduler overlap LDS traffic in the loop body). Otherwise the
+  // file is tight and we keep the minimal stop-when-relieved policy.
+  unsigned MaxExcessCombined = 0;
+  for (unsigned Idx : MBBsWithExcessArchVGPR.set_bits())
+    MaxExcessCombined = std::max(
+        MaxExcessCombined, MBBPressure[Idx].getVGPRNum(/*UnifiedVGPRFile=*/true));
+  bool CombinedHasRoom =
+      MaxExcessCombined + RewriteMFMAFormCombinedRoomMargin <= CombinedThreshold;
+  LLVM_DEBUG(dbgs() << "[MFMAStage] maxExcessCombined=" << MaxExcessCombined
+                    << " margin=" << RewriteMFMAFormCombinedRoomMargin
+                    << " limit=" << CombinedThreshold
+                    << " => CombinedHasRoom=" << CombinedHasRoom << "\n");
+  bool FullRewrite = CombinedHasRoom;
+
+  // --- Phase D: process components (speculate, measure, commit / stop) ---
+  SmallVector<unsigned, 16> CommittedIndices;
+  for (unsigned Root : CompRoots) {
+    SmallVectorImpl<unsigned> &Comp = CompMap[Root];
+
+    bool TouchesExcess = llvm::any_of(Comp, [&](unsigned I) {
+      return MBBsWithExcessArchVGPR[AllCands[I].first->getParent()->getNumber()];
+    });
+    if (!TouchesExcess && !FullRewrite)
+      continue;
+
+    for (unsigned I : Comp)
+      speculativelyApplyOne(AllCands[I].first);
+
+    SmallDenseSet<unsigned, 4> CheckedMBBs;
+    SmallVector<std::pair<unsigned, GCNRegPressure>, 4> Recomputed;
+    bool SpillWorsened = false;
+    for (unsigned I : Comp) {
+      unsigned MBBIdx = AllCands[I].first->getParent()->getNumber();
+      if (!CheckedMBBs.insert(MBBIdx).second)
+        continue;
+      GCNRegPressure NewRP = computeMBBMaxPressure(*MF.getBlockNumbered(MBBIdx));
+      Recomputed.push_back({MBBIdx, NewRP});
+      if (spillsOf(NewRP) > spillsOf(MBBPressure[MBBIdx])) {
+        SpillWorsened = true;
+        break;
+      }
+    }
+
+    // MFMA rewrite cannot lower combined pressure; if it pushes spilling higher
+    // in any touched block, undo and stop (later components only add more). This
+    // safety brake stays active even in full-rewrite mode: it is what protects
+    // tight-file kernels (e.g. opt_bug) from over-converting into AGPR spills.
+    if (SpillWorsened) {
+      for (unsigned I : Comp)
+        undoSpeculativeRewrite(AllCands[I].first, AllCands[I].second);
+      break;
+    }
+
+    for (auto &[MBBIdx, NewRP] : Recomputed) {
+      MBBPressure[MBBIdx] = NewRP;
+      bool ArchOK = NewRP.getArchVGPRNum() <= ArchVGPRThreshold;
+      bool AGPROK = NewRP.getAGPRNum() <= AGPRThreshold;
+      bool CombinedOK =
+          NewRP.getVGPRNum(/*UnifiedVGPRFile=*/true) <= CombinedThreshold;
+      if (MBBsWithExcessArchVGPR[MBBIdx] && ArchOK && AGPROK && CombinedOK)
+        MBBsWithExcessArchVGPR[MBBIdx] = false;
+    }
+
+    for (unsigned I : Comp)
+      CommittedIndices.push_back(I);
+
+    // Minimal-rewrite policy: stop as soon as all excess spilling is gone.
+    // Skipped when the combined file has headroom (FullRewrite): there we keep
+    // converting past relief to help the loop-body scheduler, since the safety
+    // brake above still guards against real spill regressions.
+    if (MBBsWithExcessArchVGPR.none() && !FullRewrite)
+      break;
+  }
+
+  LLVM_DEBUG(dbgs() << "[MFMAStage] committed " << CommittedIndices.size()
+                    << " of " << N << " candidate(s) in " << CompRoots.size()
+                    << " component(s)\n");
+
+  if (CommittedIndices.empty())
+    return false;
+
+  // --- Phase E: undo all speculative rewrites (rewrite() re-applies them) ---
+  for (unsigned I : CommittedIndices)
+    undoSpeculativeRewrite(AllCands[I].first, AllCands[I].second);
+
+  // --- Phase F: build committed set (program order) + src2 VGPR cache ---
+  llvm::sort(CommittedIndices);
+  std::vector<std::pair<MachineInstr *, unsigned>> CommittedCands;
+  CommittedCands.reserve(CommittedIndices.size());
+  for (unsigned I : CommittedIndices)
+    CommittedCands.push_back(AllCands[I]);
+
+  computeSrc2NeedsVGPRCache(CommittedCands);
+
+  // --- Phase G: back-populate RegionsWithExcessArchVGPR for
+  // shouldRevertScheduling, which runs during the per-region loop that
+  // follows. Uses region-level DAG.Pressure (still valid here). ---
+  RegionsWithExcessArchVGPR.resize(DAG.Regions.size());
+  RegionsWithExcessArchVGPR.reset();
+  for (unsigned Region = 0; Region < DAG.Regions.size(); Region++) {
+    if (DAG.Pressure[Region].getArchVGPRNum() > ST.getAddressableNumArchVGPRs())
+      RegionsWithExcessArchVGPR[Region] = true;
+  }
+
+  // --- Phase H: rewrite only the committed candidates ---
+  return rewrite(CommittedCands);
 }
 
 bool UnclusteredHighRPStage::initGCNSchedStage() {
@@ -2178,6 +2397,36 @@ bool UnclusteredHighRPStage::shouldRevertScheduling(unsigned WavesAfter) {
   return Profit < ScheduleMetrics::ScaleFactor;
 }
 
+bool RewriteMFMAFormStage::shouldRevertScheduling(unsigned WavesAfter) {
+  if (PressureAfter == PressureBefore)
+    return false;
+
+  if (GCNSchedStage::shouldRevertScheduling(WavesAfter))
+    return true;
+
+  // Unlike other stages, RewriteMFMAFormStage targets archVGPR pressure
+  // specifically. mayCauseSpilling checks isRegionWithExcessRP() (total RP
+  // flag) which may not reflect archVGPR excess. Instead, revert only if
+  // scheduling made archVGPR pressure worse than before this region was
+  // scheduled, and archVGPR is still over the physical limit.
+  if (RegionsWithExcessArchVGPR[RegionIdx]) {
+    // RewriteMFMAFormStage converts archVGPR → AGPR form; both share the same
+    // physical register limit. Revert if scheduling worsened either dimension
+    // while it is still over the physical limit.
+    unsigned MaxArchVGPRs = ST.getAddressableNumArchVGPRs();
+    if (PressureAfter.getArchVGPRNum() > MaxArchVGPRs &&
+        PressureAfter.getArchVGPRNum() > PressureBefore.getArchVGPRNum())
+      return true;
+    if (PressureAfter.getAGPRNum() > MaxArchVGPRs &&
+        PressureAfter.getAGPRNum() > PressureBefore.getAGPRNum())
+      return true;
+  } else if (mayCauseSpilling(WavesAfter)) {
+    // Region had no excess archVGPR; fall back to normal spill check.
+    return true;
+  }
+  return false;
+}
+
 bool ClusteredLowOccStage::shouldRevertScheduling(unsigned WavesAfter) {
   if (PressureAfter == PressureBefore)
     return false;
@@ -2326,6 +2575,85 @@ bool RewriteMFMAFormStage::hasUseRequiringVGPR(
   return false;
 }
 
+unsigned RewriteMFMAFormStage::spillsOf(GCNRegPressure RP) const {
+  return RP.getVGPRSpills(MF, ArchVGPRThreshold, AGPRThreshold,
+                          CombinedThreshold);
+}
+
+GCNRegPressure
+RewriteMFMAFormStage::computeMBBMaxPressure(MachineBasicBlock &MBB) {
+  GCNUpwardRPTracker Tracker(*DAG.LIS);
+  Tracker.reset(MBB, /*End=*/true);
+  GCNRegPressure MaxRP;
+  unsigned MaxSpills = 0;
+  bool AnySpill = false;
+  for (MachineInstr &MI : reverse(MBB)) {
+    if (MI.isDebugInstr())
+      continue;
+    Tracker.recede(MI);
+    const GCNRegPressure &CurRP = Tracker.getPressure();
+    unsigned Spills = spillsOf(CurRP);
+    if (Spills > 0) {
+      // Rank by spill pressure once any block point actually spills.
+      if (!AnySpill || Spills > MaxSpills) {
+        MaxSpills = Spills;
+        MaxRP = CurRP;
+        AnySpill = true;
+      }
+    } else if (!AnySpill && CurRP.getArchVGPRNum() > MaxRP.getArchVGPRNum()) {
+      // No spill anywhere yet: fall back to the ArchVGPR peak.
+      MaxRP = CurRP;
+    }
+  }
+  return MaxRP;
+}
+
+void RewriteMFMAFormStage::speculativelyApplyOne(MachineInstr *MI) {
+  int ReplacementOp = AMDGPU::getMFMASrcCVDstAGPROp(MI->getOpcode());
+  MI->setDesc(TII->get(ReplacementOp));
+  MachineOperand &Dst = MI->getOperand(0);
+  DAG.MRI.setRegClass(
+      Dst.getReg(), SRI->getEquivalentAGPRClass(DAG.MRI.getRegClass(Dst.getReg())));
+  MachineOperand *Src2 = TII->getNamedOperand(*MI, AMDGPU::OpName::src2);
+  if (Src2 && Src2->isReg())
+    DAG.MRI.setRegClass(
+        Src2->getReg(),
+        SRI->getEquivalentAGPRClass(DAG.MRI.getRegClass(Src2->getReg())));
+}
+
+void RewriteMFMAFormStage::undoSpeculativeRewrite(MachineInstr *MI,
+                                                  unsigned OriginalOpcode) {
+  MI->setDesc(TII->get(OriginalOpcode));
+  const TargetRegisterClass *ADefRC =
+      DAG.MRI.getRegClass(MI->getOperand(0).getReg());
+  DAG.MRI.setRegClass(MI->getOperand(0).getReg(),
+                      SRI->getEquivalentVGPRClass(ADefRC));
+  MachineOperand *Src2 = TII->getNamedOperand(*MI, AMDGPU::OpName::src2);
+  if (!Src2 || !Src2->isReg())
+    return;
+  const TargetRegisterClass *AUseRC = DAG.MRI.getRegClass(Src2->getReg());
+  DAG.MRI.setRegClass(Src2->getReg(), SRI->getEquivalentVGPRClass(AUseRC));
+}
+
+void RewriteMFMAFormStage::computeSrc2NeedsVGPRCache(
+    ArrayRef<std::pair<MachineInstr *, unsigned>> Cands) {
+  SmallPtrSet<MachineInstr *, 16> RewriteSet;
+  for (auto &[MI, OriginalOpcode] : Cands)
+    RewriteSet.insert(MI);
+
+  Src2NeedsVGPRCache.clear();
+  for (auto &[MI, OriginalOpcode] : Cands) {
+    MachineOperand *Src2 = TII->getNamedOperand(*MI, AMDGPU::OpName::src2);
+    if (!Src2 || !Src2->isReg()) {
+      Src2NeedsVGPRCache[MI] = false;
+      continue;
+    }
+    SmallVector<SlotIndex, 8> Src2ReachingDefs;
+    findReachingDefs(*Src2, DAG.LIS, Src2ReachingDefs);
+    Src2NeedsVGPRCache[MI] = hasUseRequiringVGPR(Src2ReachingDefs, RewriteSet);
+  }
+}
+
 void RewriteMFMAFormStage::resetRewriteCandsToVGPR(
     ArrayRef<std::pair<MachineInstr *, unsigned>> RewriteCands) {
   for (auto [MI, OriginalOpcode] : RewriteCands) {
@@ -2355,14 +2683,16 @@ bool RewriteMFMAFormStage::isRewriteCandidate(MachineInstr *MI) const {
   if (AMDGPU::getMFMASrcCVDstAGPROp(MI->getOpcode()) == -1)
     return false;
   // Reject candidates whose users force an unavoidable bridge copy.
-  Register DstReg = MI->getOperand(0).getReg();
+  /*Register DstReg = MI->getOperand(0).getReg();
   for (const MachineOperand &Use : DAG.MRI.use_nodbg_operands(DstReg)) {
     if (!TII->isMAI(*Use.getParent()) && !Use.getParent()->isCopy())
       return false;
-  }
+  }*/
   return true;
 }
 
+// TODO: dead code after the closed-loop migration in initGCNSchedStage.
+// Kept temporarily for reference; remove once the closed-loop path is validated.
 bool RewriteMFMAFormStage::initHeuristics(
     std::vector<std::pair<MachineInstr *, unsigned>> &RewriteCands,
     DenseMap<MachineBasicBlock *, std::set<Register>> &CopyForUse,
@@ -2469,6 +2799,8 @@ bool RewriteMFMAFormStage::initHeuristics(
   return Changed;
 }
 
+// TODO: dead code after the closed-loop migration in initGCNSchedStage.
+// Kept temporarily for reference; remove once the closed-loop path is validated.
 int64_t RewriteMFMAFormStage::getRewriteCost(
     ArrayRef<std::pair<MachineInstr *, unsigned>> RewriteCands,
     const DenseMap<MachineBasicBlock *, std::set<Register>> &CopyForUse,
@@ -2485,6 +2817,10 @@ int64_t RewriteMFMAFormStage::getRewriteCost(
   unsigned AGPRThreshold = MaxVectorRegs.second;
   unsigned CombinedThreshold = ST.getMaxNumVGPRs(MF);
 
+  LLVM_DEBUG(dbgs() << "[MFMACost] Thresholds: ArchVGPR=" << ArchVGPRThreshold
+                    << " AGPR=" << AGPRThreshold
+                    << " Combined=" << CombinedThreshold << "\n");
+
   for (unsigned Region = 0; Region < DAG.Regions.size(); Region++) {
     if (!RegionsWithExcessArchVGPR[Region])
       continue;
@@ -2492,6 +2828,24 @@ int64_t RewriteMFMAFormStage::getRewriteCost(
     GCNRegPressure &PressureBefore = DAG.Pressure[Region];
     unsigned SpillCostBefore = PressureBefore.getVGPRSpills(
         MF, ArchVGPRThreshold, AGPRThreshold, CombinedThreshold);
+
+    // The register allocator can usually absorb a small ArchVGPR overshoot
+    // (splitting/remat) without real spills.  Model that as an absorbable
+    // margin of RewriteMFMAFormMinExcessPercent of the ArchVGPR limit and
+    // subtract it from the pre-rewrite spill estimate, so only the portion of
+    // the spill that exceeds this margin counts as a rewrite benefit.  This
+    // avoids rewriting for spills that only exist in the peak-pressure estimate
+    // but never materialize after RA (pressure just grazing the limit).
+    unsigned Margin = ArchVGPRThreshold * RewriteMFMAFormMinExcessPercent / 100;
+    unsigned EffSpillCostBefore =
+        SpillCostBefore > Margin ? SpillCostBefore - Margin : 0;
+
+    LLVM_DEBUG(dbgs() << "[MFMACost] Region " << Region << " PressureBefore:"
+                      << " ArchVGPR=" << PressureBefore.getArchVGPRNum()
+                      << " AGPR=" << PressureBefore.getAGPRNum()
+                      << " spillBefore=" << SpillCostBefore
+                      << " margin=" << Margin
+                      << " effSpillBefore=" << EffSpillCostBefore << "\n");
 
     // For the cases we care about (i.e. ArchVGPR usage is greater than the
     // addressable limit), rewriting alone should bring pressure to manageable
@@ -2512,21 +2866,42 @@ int64_t RewriteMFMAFormStage::getRewriteCost(
                                 : 1;
 
     // This assumes perfect spilling / splitting -- using one spill / copy
-    // instruction and one restoreFrom / copy for each excess register,
-    int64_t SpillCost = ((int)SpillCostAfter - (int)SpillCostBefore) * 2;
+    // instruction and one restoreFrom / copy for each excess register.
+    // RawSpillCost uses the true pre-rewrite spill (for the "did rewrite make a
+    // region worse?" bail check); SpillCost uses the margin-adjusted spill so
+    // that only the portion beyond the RA-absorbable margin counts as benefit.
+    int64_t RawSpillCost = ((int)SpillCostAfter - (int)SpillCostBefore) * 2;
+    int64_t SpillCost = ((int)SpillCostAfter - (int)EffSpillCostBefore) * 2;
 
     // Also account for the block frequency.
-    if (RelativeFreqIsDenom)
+    if (RelativeFreqIsDenom) {
+      RawSpillCost /= (int64_t)RelativeFreq;
       SpillCost /= (int64_t)RelativeFreq;
-    else
+    } else {
+      RawSpillCost *= (int64_t)RelativeFreq;
       SpillCost *= (int64_t)RelativeFreq;
-
-    // If we have increased spilling in any block, just bail.
-    if (SpillCost > 0) {
-      resetRewriteCandsToVGPR(RewriteCands);
-      return SpillCost;
     }
 
+    LLVM_DEBUG(dbgs() << "[MFMACost] Region " << Region
+                      << " spillBefore=" << SpillCostBefore
+                      << " spillAfter=" << SpillCostAfter
+                      << " BlockFreq=" << BlockFreq << " EntryFreq=" << EntryFreq
+                      << " RelFreqIsDenom=" << RelativeFreqIsDenom
+                      << " RelFreq=" << RelativeFreq
+                      << " => SpillCost=" << SpillCost << "\n");
+
+    // If the rewrite genuinely increases spilling in any block, bail.  Use the
+    // unadjusted RawSpillCost here: the absorbable margin must not turn a
+    // real net improvement into a fake regression.
+    if (RawSpillCost > 0) {
+      LLVM_DEBUG(dbgs() << "[MFMACost] BAIL: RawSpillCost>0 at Region " << Region
+                        << ", returning " << RawSpillCost << "\n");
+      resetRewriteCandsToVGPR(RewriteCands);
+      return RawSpillCost;
+    }
+
+    // Only margin-exceeding spill reduction counts as benefit; clamp positives
+    // (within-margin regions) to zero so they neither help nor bail.
     if (SpillCost < BestSpillCost)
       BestSpillCost = SpillCost;
   }
@@ -2561,6 +2936,12 @@ int64_t RewriteMFMAFormStage::getRewriteCost(
       CopyCost += RC->getCopyCost() * UseFreq;
     }
   }
+
+  LLVM_DEBUG(dbgs() << "[MFMACost] FINAL Cost(spill)=" << Cost
+                    << " CopyCost=" << CopyCost
+                    << " total=" << (Cost + (int64_t)CopyCost)
+                    << " (<=0 => rewrite) CopyForDef=" << CopyForDef.size()
+                    << " CopyForUseBlocks=" << CopyForUse.size() << "\n");
 
   // Reset the classes that were changed to AGPR for better register bank
   // analysis. We must do rewriting after copy-insertion, as some defs of the
@@ -2834,7 +3215,7 @@ bool RewriteMFMAFormStage::rewrite(
       // Since we know this use has only one reaching def, we can replace the
       // use reg.
       RU->setReg(NewUseReg);
-      // Track the copy source operand for r eplacement.
+      // Track the copy source operand for replacement.
       DstRegSet.insert(&VGPRCopy->getOperand(1));
     }
 
@@ -2927,10 +3308,14 @@ bool RewriteMFMAFormStage::rewrite(
   RegionPressureMap LiveInUpdater(&DAG, false);
   LiveInUpdater.buildLiveRegMap();
 
-  for (unsigned Region = 0; Region < DAG.Regions.size(); Region++)
+  // LIS->reanalyze() affects live intervals across the entire function, so all
+  // regions must have their pressure updated. Refreshing only RegionIdx would
+  // leave other regions with stale pressure data that could cause incorrect
+  // occupancy decisions in subsequent stages.
+  for (unsigned Region = 0; Region < DAG.Regions.size(); Region++) {
     DAG.LiveIns[Region] = LiveInUpdater.getLiveRegsForRegionIdx(Region);
-
-  DAG.Pressure[RegionIdx] = DAG.getRealRegPressure(RegionIdx);
+    DAG.Pressure[Region] = DAG.getRealRegPressure(Region);
+  }
 
   return true;
 }
