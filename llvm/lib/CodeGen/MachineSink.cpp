@@ -245,6 +245,19 @@ private:
                                        const MachineBasicBlock &MBB);
 
   bool registerPressureExceedsLimit(const MachineBasicBlock &MBB);
+
+  void computeBlockMaxPressure(MachineFunction &MF);
+  bool sinkRaisesCriticalPressure(MachineInstr &MI, MachineBasicBlock *MBB,
+                                  MachineBasicBlock *SuccToSinkTo);
+  std::vector<int> sinkPressureDelta(MachineInstr &MI) const;
+  void notePressureOfSink(MachineInstr &MI, MachineBasicBlock *SuccToSinkTo);
+
+  /// Peak register pressure of each block at the start of the pass, from SSA
+  /// liveness; only computed for targets with a pressure budget
+  /// (TargetInstrInfo::getRegPressureBudget).
+  DenseMap<const MachineBasicBlock *, std::vector<unsigned>> BlockMaxPressure;
+  /// For each pressure set, the budget of the function's peak pressure.
+  std::vector<unsigned> PressureBudget;
 };
 
 class MachineSinkingLegacy : public MachineFunctionPass {
@@ -781,6 +794,8 @@ bool MachineSinking::run(MachineFunction &MF) {
 
   bool EverMadeChange = false;
 
+  computeBlockMaxPressure(MF);
+
   while (true) {
     bool MadeChange = false;
 
@@ -880,6 +895,7 @@ bool MachineSinking::run(MachineFunction &MF) {
 
   HasStoreCache.clear();
   StoreInstrCache.clear();
+  BlockMaxPressure.clear();
 
   releaseMemory();
   return EverMadeChange;
@@ -1195,6 +1211,202 @@ bool MachineSinking::registerPressureExceedsLimit(
   return false;
 }
 
+/// Compute the peak register pressure of every block from SSA liveness, for
+/// sinkRaisesCriticalPressure(). getBBRegisterPressure() cannot be used for
+/// this: before register allocation it does not see the values that are live
+/// across a block, which are what sinking adds to.
+void MachineSinking::computeBlockMaxPressure(MachineFunction &MF) {
+  BlockMaxPressure.clear();
+  unsigned NumPS = TRI->getNumRegPressureSets();
+  // Only targets with a pressure budget need it.
+  bool AnyBudget = false;
+  for (unsigned PS = 0; PS < NumPS && !AnyBudget; ++PS)
+    AnyBudget = TII->getRegPressureBudget(MF, PS, 0) != ~0u;
+  if (!AnyBudget)
+    return;
+
+  // The virtual registers live into and out of each block.
+  unsigned N = MRI->getNumVirtRegs();
+  DenseMap<const MachineBasicBlock *, BitVector> LiveIn, LiveOut;
+  for (MachineBasicBlock &MBB : MF) {
+    LiveIn[&MBB].resize(N);
+    LiveOut[&MBB].resize(N);
+  }
+  SmallVector<MachineBasicBlock *, 16> Worklist;
+  SmallPtrSet<const MachineBasicBlock *, 4> DefBlocks;
+  for (unsigned I = 0; I < N; ++I) {
+    Register Reg = Register::index2VirtReg(I);
+    if (MRI->reg_nodbg_empty(Reg))
+      continue;
+    DefBlocks.clear();
+    for (MachineInstr &Def : MRI->def_instructions(Reg))
+      DefBlocks.insert(Def.getParent());
+    Worklist.clear();
+    for (MachineOperand &MO : MRI->use_nodbg_operands(Reg)) {
+      MachineInstr *UseMI = MO.getParent();
+      if (UseMI->isPHI()) {
+        // A PHI uses the register at the end of the incoming block.
+        MachineBasicBlock *Pred =
+            UseMI->getOperand(UseMI->getOperandNo(&MO) + 1).getMBB();
+        LiveOut[Pred].set(I);
+        if (!DefBlocks.count(Pred))
+          Worklist.push_back(Pred);
+        continue;
+      }
+      if (!DefBlocks.count(UseMI->getParent()))
+        Worklist.push_back(UseMI->getParent());
+    }
+    while (!Worklist.empty()) {
+      MachineBasicBlock *B = Worklist.pop_back_val();
+      BitVector &In = LiveIn[B];
+      if (In.test(I))
+        continue;
+      In.set(I);
+      for (MachineBasicBlock *P : B->predecessors()) {
+        LiveOut[P].set(I);
+        if (!DefBlocks.count(P) && !LiveIn[P].test(I))
+          Worklist.push_back(P);
+      }
+    }
+  }
+
+  // The peak of each block, walking it bottom-up from its live-out set.
+  auto Add = [&](std::vector<int> &P, Register Reg, int Sign) {
+    const TargetRegisterClass *RC = MRI->getRegClass(Reg);
+    int Weight = Sign * int(TRI->getRegClassWeight(RC).RegWeight);
+    for (const int *PS = TRI->getRegClassPressureSets(RC); *PS != -1; ++PS)
+      P[*PS] += Weight;
+  };
+  for (MachineBasicBlock &MBB : MF) {
+    std::vector<int> P(NumPS, 0);
+    BitVector Live = LiveOut[&MBB];
+    for (unsigned I : Live.set_bits())
+      Add(P, Register::index2VirtReg(I), 1);
+    std::vector<int> Max = P;
+    for (const MachineInstr &MI : llvm::reverse(MBB)) {
+      if (MI.isPHI() || MI.isDebugOrPseudoInstr())
+        continue;
+      for (const MachineOperand &MO : MI.all_defs()) {
+        Register Reg = MO.getReg();
+        if (Reg.isVirtual() && Live.test(Reg.virtRegIndex())) {
+          Live.reset(Reg.virtRegIndex());
+          Add(P, Reg, -1);
+        }
+      }
+      for (const MachineOperand &MO : MI.all_uses()) {
+        Register Reg = MO.getReg();
+        if (Reg.isVirtual() && !MO.isUndef() &&
+            !Live.test(Reg.virtRegIndex())) {
+          Live.set(Reg.virtRegIndex());
+          Add(P, Reg, 1);
+        }
+      }
+      for (unsigned PS = 0; PS < NumPS; ++PS)
+        Max[PS] = std::max(Max[PS], P[PS]);
+    }
+    BlockMaxPressure[&MBB] = std::vector<unsigned>(Max.begin(), Max.end());
+  }
+
+  // Sinking may raise a block's pressure up to the budget of the function's
+  // peak: below that, the function's cost is set by its peak anyway.
+  PressureBudget.assign(NumPS, ~0u);
+  for (unsigned PS = 0; PS < NumPS; ++PS) {
+    unsigned Peak = 0;
+    for (const auto &[MBB, Max] : BlockMaxPressure)
+      Peak = std::max(Peak, Max[PS]);
+    PressureBudget[PS] = TII->getRegPressureBudget(MF, PS, Peak);
+    LLVM_DEBUG(if (PressureBudget[PS] != ~0u) dbgs()
+               << "Pressure set " << TRI->getRegPressureSetName(PS) << " peak "
+               << Peak << " budget " << PressureBudget[PS] << '\n');
+  }
+}
+
+/// Return true if sinking \p MI from \p MBB into \p SuccToSinkTo keeps more
+/// registers live across than it frees, and that raises the pressure of a set
+/// above the budget of the function's peak (TargetInstrInfo::
+/// getRegPressureBudget), e.g. lowering occupancy. Operands used only in
+/// MI's block become live into SuccToSinkTo, while MI's defs stop being live
+/// across. For example, sinking a chain of selects into a conditional store
+/// block keeps every select's inputs live instead of one result.
+/// Return the change in each pressure set's pressure across the edge when \p MI
+/// is sunk out of its block: its defs stop being live across, and its operands
+/// used only in its block start to be.
+std::vector<int> MachineSinking::sinkPressureDelta(MachineInstr &MI) const {
+  std::vector<int> Delta(TRI->getNumRegPressureSets(), 0);
+  auto Add = [&](Register Reg, int Sign) {
+    const TargetRegisterClass *RC = MRI->getRegClass(Reg);
+    int Weight = Sign * int(TRI->getRegClassWeight(RC).RegWeight);
+    for (const int *PS = TRI->getRegClassPressureSets(RC); *PS != -1; ++PS)
+      Delta[*PS] += Weight;
+  };
+  for (const MachineOperand &MO : MI.all_defs())
+    if (MO.getReg().isVirtual())
+      Add(MO.getReg(), -1);
+  // isProfitableToSinkTo() recurses through postdominators with MBB set to the
+  // intermediate block, so measure from where MI is now: that is where the
+  // operands' live ranges start to grow.
+  MachineBasicBlock *From = MI.getParent();
+  SmallSet<Register, 8> Seen;
+  for (const MachineOperand &MO : MI.all_uses()) {
+    Register Reg = MO.getReg();
+    if (!Reg.isVirtual() || MO.isUndef() || !Seen.insert(Reg).second)
+      continue;
+    // A register used outside From is live out of it anyway.
+    if (llvm::none_of(
+            MRI->use_nodbg_instructions(Reg),
+            [&](const MachineInstr &U) { return U.getParent() != From; }))
+      Add(Reg, 1);
+  }
+  return Delta;
+}
+
+/// Record that \p MI is sunk into \p SuccToSinkTo: the registers it keeps live
+/// now add to the pressure of its block and of the destination, so that later
+/// sinks are checked against the raised pressure.
+void MachineSinking::notePressureOfSink(MachineInstr &MI,
+                                        MachineBasicBlock *SuccToSinkTo) {
+  if (BlockMaxPressure.empty())
+    return;
+  std::vector<int> Delta = sinkPressureDelta(MI);
+  for (MachineBasicBlock *B : {MI.getParent(), SuccToSinkTo}) {
+    auto It = BlockMaxPressure.find(B);
+    if (It == BlockMaxPressure.end())
+      continue;
+    for (unsigned PS = 0, E = Delta.size(); PS != E; ++PS)
+      if (Delta[PS] > 0)
+        It->second[PS] += Delta[PS];
+  }
+}
+
+bool MachineSinking::sinkRaisesCriticalPressure(
+    MachineInstr &MI, MachineBasicBlock *MBB, MachineBasicBlock *SuccToSinkTo) {
+  if (BlockMaxPressure.empty())
+    return false;
+  std::vector<int> Delta = sinkPressureDelta(MI);
+  MachineBasicBlock *From = MI.getParent();
+  // Blocks created since the pressures were computed (split critical edges)
+  // have none.
+  auto PeakOf = [&](const MachineBasicBlock *B, unsigned PS) -> unsigned {
+    auto It = BlockMaxPressure.find(B);
+    return It == BlockMaxPressure.end() ? 0 : It->second[PS];
+  };
+  for (unsigned PS = 0, E = Delta.size(); PS != E; ++PS) {
+    if (Delta[PS] <= 0 || PressureBudget[PS] == ~0u)
+      continue;
+    unsigned Pressure = std::max({PeakOf(From, PS), PeakOf(MBB, PS),
+                                  PeakOf(SuccToSinkTo, PS)}) +
+                        Delta[PS];
+    if (Pressure > PressureBudget[PS]) {
+      LLVM_DEBUG(dbgs() << "Not sinking, would raise pressure set "
+                        << TRI->getRegPressureSetName(PS) << " to " << Pressure
+                        << ", above its budget " << PressureBudget[PS] << ": "
+                        << MI);
+      return true;
+    }
+  }
+  return false;
+}
+
 /// isProfitableToSinkTo - Return true if it is profitable to sink MI.
 bool MachineSinking::isProfitableToSinkTo(Register Reg, MachineInstr &MI,
                                           MachineBasicBlock *MBB,
@@ -1203,6 +1415,13 @@ bool MachineSinking::isProfitableToSinkTo(Register Reg, MachineInstr &MI,
   assert(SuccToSinkTo && "Invalid SinkTo Candidate BB");
 
   if (MBB == SuccToSinkTo)
+    return false;
+
+  // Never profitable if it raises register pressure to a critical level. This
+  // is checked before every accepting path below, including sinking into a
+  // postdominator to sink further later: sinking a chain one instruction at a
+  // time looks neutral per step but pulls every instruction's inputs along.
+  if (sinkRaisesCriticalPressure(MI, MBB, SuccToSinkTo))
     return false;
 
   // It is profitable if SuccToSinkTo does not post dominate current block.
@@ -1912,6 +2131,7 @@ bool MachineSinking::SinkInstruction(MachineInstr &MI, bool &SawStore,
   if (MI.getMF()->getFunction().getSubprogram() && MI.isCopy())
     SalvageUnsunkDebugUsersOfCopy(MI, SuccToSinkTo);
 
+  notePressureOfSink(MI, SuccToSinkTo);
   performSink(MI, *SuccToSinkTo, InsertPos, DbgUsersToSink);
 
   return true;

@@ -632,15 +632,14 @@ define amdgpu_kernel void @introduced_copy_to_sgpr(i64 %arg, i32 %arg1, i32 %arg
 ; GFX908-NEXT:    s_cbranch_vccnz .LBB3_4
 ; GFX908-NEXT:  ; %bb.6: ; %bb51
 ; GFX908-NEXT:    ; in Loop: Header=BB3_5 Depth=2
-; GFX908-NEXT:  ; %bb.7: ; in Loop: Header=BB3_5 Depth=2
 ; GFX908-NEXT:    v_add_f32_e32 v17, v12, v8
 ; GFX908-NEXT:    v_add_f32_e32 v18, v13, v9
 ; GFX908-NEXT:    v_add_f32_e32 v19, 0, v8
 ; GFX908-NEXT:    v_add_f32_e32 v20, 0, v9
 ; GFX908-NEXT:    v_fma_mix_f32 v10, v16, 1.0, v10 op_sel_hi:[1,1,0]
 ; GFX908-NEXT:    v_fma_mix_f32 v11, v16, 1.0, v11 op_sel:[1,0,0] op_sel_hi:[1,1,0]
-; GFX908-NEXT:    v_fma_mix_f32 v8, v15, 1.0, v8 op_sel_hi:[1,1,0]
 ; GFX908-NEXT:    v_fma_mix_f32 v9, v15, 1.0, v9 op_sel:[1,0,0] op_sel_hi:[1,1,0]
+; GFX908-NEXT:    v_fma_mix_f32 v8, v15, 1.0, v8 op_sel_hi:[1,1,0]
 ; GFX908-NEXT:    v_add_f32_e32 v1, v1, v18
 ; GFX908-NEXT:    v_add_f32_e32 v0, v0, v17
 ; GFX908-NEXT:    v_add_f32_e32 v3, v3, v20
@@ -648,6 +647,7 @@ define amdgpu_kernel void @introduced_copy_to_sgpr(i64 %arg, i32 %arg1, i32 %arg
 ; GFX908-NEXT:    v_add_f32_e32 v5, v5, v11
 ; GFX908-NEXT:    v_add_f32_e32 v4, v4, v10
 ; GFX908-NEXT:    v_add_f32_e32 v7, v7, v9
+; GFX908-NEXT:  ; %bb.7: ; in Loop: Header=BB3_5 Depth=2
 ; GFX908-NEXT:    v_add_f32_e32 v6, v6, v8
 ; GFX908-NEXT:    s_branch .LBB3_4
 ; GFX908-NEXT:  ; %bb.8:

@@ -404,6 +404,23 @@ bool SIInstrInfo::isSafeToSink(MachineInstr &MI,
   return true;
 }
 
+unsigned SIInstrInfo::getRegPressureBudget(const MachineFunction &MF,
+                                           unsigned PSet,
+                                           unsigned Pressure) const {
+  // VGPRs decide occupancy: the budget is the most VGPRs that still allow the
+  // occupancy of Pressure. Once that is all the function can use, there is no
+  // occupancy left to lose, only spilling, which register allocation decides.
+  if (PSet != AMDGPU::RegisterPressureSets::VGPR_32)
+    return ~0u;
+  unsigned MaxVGPRs = ST.getMaxNumVGPRs(MF);
+  unsigned BlockSize =
+      MF.getInfo<SIMachineFunctionInfo>()->getDynamicVGPRBlockSize();
+  unsigned Occupancy =
+      ST.getOccupancyWithNumVGPRs(std::max(Pressure, 1u), BlockSize);
+  unsigned Budget = ST.getMaxNumVGPRs(Occupancy, BlockSize);
+  return Budget >= MaxVGPRs ? ~0u : Budget;
+}
+
 bool SIInstrInfo::areLoadsFromSameBasePtr(SDNode *Load0, SDNode *Load1,
                                           int64_t &Offset0,
                                           int64_t &Offset1) const {

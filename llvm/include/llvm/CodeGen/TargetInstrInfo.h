@@ -224,6 +224,19 @@ public:
     return false;
   }
 
+  /// Return the highest pressure in register pressure set \p PSet that costs
+  /// no more performance in \p MF than a pressure of \p Pressure, e.g. the
+  /// most registers that still allow the same occupancy. Return ~0u if
+  /// pressure in \p PSet does not affect performance at that level, which is
+  /// the default. MachineSink does not sink an instruction into a block that
+  /// does not postdominate it when that raises the pressure there above the
+  /// budget of the function's peak pressure.
+  virtual unsigned getRegPressureBudget(const MachineFunction &MF,
+                                        unsigned PSet,
+                                        unsigned Pressure) const {
+    return ~0u;
+  }
+
 protected:
   /// For instructions with opcodes for which the M_REMATERIALIZABLE flag is
   /// set, this hook lets the target specify whether the instruction is actually

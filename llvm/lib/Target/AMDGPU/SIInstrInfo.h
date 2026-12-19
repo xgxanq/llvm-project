@@ -306,6 +306,9 @@ public:
   bool isSafeToSink(MachineInstr &MI, MachineBasicBlock *SuccToSinkTo,
                     MachineCycleInfo *CI) const override;
 
+  unsigned getRegPressureBudget(const MachineFunction &MF, unsigned PSet,
+                                unsigned Pressure) const override;
+
   bool areLoadsFromSameBasePtr(SDNode *Load0, SDNode *Load1, int64_t &Offset0,
                                int64_t &Offset1) const override;
 
