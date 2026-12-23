@@ -30,6 +30,7 @@
 #include "AMDGPUMacroFusion.h"
 #include "AMDGPUNextUseAnalysis.h"
 #include "AMDGPUPerfHintAnalysis.h"
+#include "AMDGPUPlanVGPRBanks.h"
 #include "AMDGPUPreRAHazardRecognizer.h"
 #include "AMDGPUPreloadKernArgProlog.h"
 #include "AMDGPUPrepareAGPRAlloc.h"
@@ -543,6 +544,7 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeAMDGPUTarget() {
   initializeAMDGPUInsertDelayAluLegacyPass(*PR);
   initializeAMDGPUAlignWideVALURunsLegacyPass(*PR);
   initializeAMDGPULowerVGPREncodingLegacyPass(*PR);
+  initializeAMDGPUPlanVGPRBanksLegacyPass(*PR);
   initializeSIInsertHardClausesLegacyPass(*PR);
   initializeSIInsertAsyncBarrierArriveWorkaroundLegacyPass(*PR);
   initializeSIInsertWaitcntsLegacyPass(*PR);
@@ -1704,6 +1706,11 @@ void GCNPassConfig::addOptimizedRegAlloc() {
 }
 
 bool GCNPassConfig::addPreRewrite() {
+  if (CLOpts.vgpr_bank_plan &&
+      (VGPRRegAlloc == useDefaultRegisterAllocator ||
+       VGPRRegAlloc == createGreedyVGPRRegisterAllocator))
+    addPass(&AMDGPUPlanVGPRBanksLegacyID);
+
   if (CLOpts.reassign_regs)
     addPass(&GCNNSAReassignID);
 
@@ -2425,6 +2432,9 @@ Error AMDGPUCodeGenPassBuilder::addGlobalInstructionSelect(
 }
 
 void AMDGPUCodeGenPassBuilder::addPreRewrite(PassManagerWrapper &PMW) {
+  if (CLOpts.vgpr_bank_plan && VGPRRegAllocNPM != RegAllocType::Fast)
+    addMachineFunctionPass(AMDGPUPlanVGPRBanksPass(), PMW);
+
   if (CLOpts.reassign_regs) {
     addMachineFunctionPass(GCNNSAReassignPass(), PMW);
   }

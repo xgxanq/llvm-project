@@ -267,6 +267,12 @@ defm : BoolField<"amdgpu-opt-exec-mask-pre-ra", "true",
   "Run pre-RA exec mask optimizations">;
 defm : BoolField<"amdgpu-opt-vgpr-liverange", "true",
   "Enable VGPR liverange optimizations for if-else structure">;
+defm : BoolField<"amdgpu-vgpr-bank-plan", "false",
+  "Optimize joint VGPR bank assignments on gfx1250">;
+defm : BoolField<"amdgpu-vgpr-bank-plan-block-frequency", "true",
+  "Weight VGPR bank selectors by estimated block executions">;
+defm : BoolField<"amdgpu-vgpr-bank-plan-no-block-regression", "false",
+  "Reject a VGPR bank plan that raises any block's selector cost">;
 defm : BoolField<"amdgpu-reassign-regs", "true",
   "Enable register reassign optimizations on gfx10+">;
 defm : OptionalBoolField<"amdgpu-scalar-ir-passes",

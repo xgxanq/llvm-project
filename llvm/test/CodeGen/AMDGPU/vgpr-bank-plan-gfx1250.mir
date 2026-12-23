@@ -1,0 +1,418 @@
+# RUN: llc -mtriple=amdgpu12.50-amd-amdhsa -verify-machineinstrs -passes=greedy,virt-reg-rewriter,amdgpu-lower-vgpr-encoding %s -o - | FileCheck %s --check-prefixes=BASE,CHECK
+# RUN: llc -mtriple=amdgpu12.50-amd-amdhsa -verify-machineinstrs -amdgpu-vgpr-bank-plan -start-before=greedy -stop-before=amdgpu-mark-last-scratch-load %s -o %t.mir
+# RUN: llc -mtriple=amdgpu12.50-amd-amdhsa -verify-machineinstrs -run-pass=amdgpu-lower-vgpr-encoding %t.mir -o - | FileCheck %s --check-prefixes=PLAN,CHECK
+
+--- |
+  define amdgpu_kernel void @choose_bank() #0 { ret void }
+  define amdgpu_kernel void @prefer_hotter_of_two_cold_blocks() #0 { ret void }
+  define amdgpu_kernel void @keep_original() #0 { ret void }
+  define amdgpu_kernel void @swap_banks() #0 { ret void }
+  define amdgpu_kernel void @keep_commutable_layout() #0 { ret void }
+  define amdgpu_kernel void @reject_small_setter_increase() #0 { ret void }
+  define amdgpu_kernel void @skip_setreg_mode_variant() #0 { ret void }
+  define amdgpu_kernel void @allow_inline_load_wait() #0 { ret void }
+  define amdgpu_kernel void @allow_inline_alu_with_lo256_vgprs() #0 { ret void }
+  define amdgpu_kernel void @skip_inline_asm_using_high_vgpr() #0 { ret void }
+  define amdgpu_kernel void @allow_inline_asm_with_lo256_def() #0 { ret void }
+  define amdgpu_kernel void @score_scalar_to_vector_copy() #0 { ret void }
+  define amdgpu_kernel void @score_vector32_copy() #0 { ret void }
+  define amdgpu_kernel void @score_vector64_copy() #0 { ret void }
+  define amdgpu_kernel void @score_vector16_copy() #1 { ret void }
+
+  attributes #0 = { "amdgpu-flat-work-group-size"="32,32" "amdgpu-waves-per-eu"="1,2" }
+  attributes #1 = { "amdgpu-flat-work-group-size"="32,32" "amdgpu-waves-per-eu"="1,2" "target-features"="+real-true16" }
+...
+---
+name: choose_bank
+tracksRegLiveness: true
+machineFunctionInfo:
+  occupancy: 2
+body: |
+  bb.0:
+    liveins: $vgpr256
+
+    ; Moving %0 to bank 1 keeps src0 in the same bank for all three
+    ; instructions. The live-in prevents it from using the first VGPR there.
+    ; BASE-LABEL: name: choose_bank
+    ; BASE: S_SET_VGPR_MSB 65
+    ; BASE-NEXT: $vgpr261 = V_NOT_B32_e32 $vgpr256
+    ; BASE-NEXT: S_SET_VGPR_MSB
+    ; BASE-NEXT: $vgpr262 = V_NOT_B32_e32 {{.*}}$vgpr0
+    ; BASE-NEXT: S_SET_VGPR_MSB
+    ; BASE-NEXT: $vgpr263 = V_NOT_B32_e32 {{.*}}$vgpr256
+    ;
+    ; PLAN-LABEL: name: choose_bank
+    ; PLAN: S_SET_VGPR_MSB 65
+    ; PLAN-NEXT: $vgpr261 = V_NOT_B32_e32 $vgpr256
+    ; PLAN-NEXT: $vgpr262 = V_NOT_B32_e32 {{.*}}$vgpr257
+    ; PLAN-NEXT: $vgpr263 = V_NOT_B32_e32 {{.*}}$vgpr256
+    ; PLAN-NEXT: S_ENDPGM
+    %0:vgpr_32 = IMPLICIT_DEF
+    $vgpr261 = V_NOT_B32_e32 $vgpr256, implicit $exec
+    $vgpr262 = V_NOT_B32_e32 %0, implicit $exec
+    $vgpr263 = V_NOT_B32_e32 $vgpr256, implicit $exec
+    S_ENDPGM 0, implicit $vgpr261, implicit $vgpr262, implicit $vgpr263
+...
+---
+name: prefer_hotter_of_two_cold_blocks
+tracksRegLiveness: true
+machineFunctionInfo:
+  occupancy: 2
+body: |
+  bb.0:
+    successors: %bb.1(0x00000040), %bb.3(0x7fffffc0)
+    liveins: $vgpr256
+
+    ; Moving %0 to bank 1 saves two setters in bb.1 and adds two in bb.2.
+    ; Both blocks are cold, but bb.1 runs twice as often as bb.2.
+    ; BASE-LABEL: name: prefer_hotter_of_two_cold_blocks
+    ; BASE: $vgpr262 = V_NOT_B32_e32 {{.*}}$vgpr0
+    ; PLAN-LABEL: name: prefer_hotter_of_two_cold_blocks
+    ; PLAN: $vgpr262 = V_NOT_B32_e32 {{.*}}$vgpr257
+    %0:vgpr_32 = IMPLICIT_DEF
+    S_CBRANCH_EXECNZ %bb.3, implicit $exec
+
+  bb.1:
+    successors: %bb.2(0x40000000), %bb.3(0x40000000)
+    liveins: $vgpr256
+
+    dead $vgpr261 = V_NOT_B32_e32 $vgpr256, implicit $exec
+    dead $vgpr262 = V_NOT_B32_e32 %0, implicit $exec
+    dead $vgpr263 = V_NOT_B32_e32 $vgpr256, implicit $exec
+    S_CBRANCH_EXECNZ %bb.3, implicit $exec
+
+  bb.2:
+    successors: %bb.3
+
+    dead $vgpr4 = V_NOT_B32_e32 %0, implicit $exec
+    S_BRANCH %bb.3
+
+  bb.3:
+    S_ENDPGM 0
+...
+---
+name: keep_original
+tracksRegLiveness: true
+machineFunctionInfo:
+  occupancy: 2
+body: |
+  bb.0:
+    liveins: $vgpr3, $vgpr256
+
+    ; Both banks are available, but the original allocation already keeps
+    ; the three sources in bank 0 and requires only one setter.
+    ; CHECK-LABEL: name: keep_original
+    ; CHECK: $vgpr4 = V_NOT_B32_e32 $vgpr3
+    ; CHECK-NEXT: $vgpr5 = V_NOT_B32_e32 {{.*}}$vgpr0
+    ; CHECK-NEXT: $vgpr6 = V_NOT_B32_e32 {{.*}}$vgpr3
+    ; CHECK-NEXT: S_SET_VGPR_MSB
+    ; CHECK-NEXT: $vgpr7 = V_NOT_B32_e32 {{.*}}$vgpr256
+    %0:vgpr_32 = IMPLICIT_DEF
+    $vgpr4 = V_NOT_B32_e32 $vgpr3, implicit $exec
+    $vgpr5 = V_NOT_B32_e32 %0, implicit $exec
+    $vgpr6 = V_NOT_B32_e32 $vgpr3, implicit $exec
+    $vgpr7 = V_NOT_B32_e32 $vgpr256, implicit $exec
+    S_ENDPGM 0, implicit $vgpr4, implicit $vgpr5, implicit $vgpr6, implicit $vgpr7
+...
+---
+name: swap_banks
+tracksRegLiveness: true
+machineFunctionInfo:
+  occupancy: 2
+registers:
+  - { id: 0, class: vgpr_32, preferred-register: '$vgpr256' }
+  - { id: 1, class: vgpr_32 }
+body: |
+  bb.0:
+    liveins: $vgpr257
+
+    ; Greedy and the live-order seed give %0 the only free high VGPR.
+    ; Moving %0 to bank 0 alone adds setters, and bank 1 has no room
+    ; for %1. Considering the two intervals together saves two setters.
+    ; BASE-LABEL: name: swap_banks
+    ; BASE: $vgpr256 = IMPLICIT_DEF
+    ; BASE-NEXT: renamable $vgpr0 = IMPLICIT_DEF
+    ; BASE-COUNT-5: S_SET_VGPR_MSB
+    ; BASE-NOT: S_SET_VGPR_MSB
+    ; BASE: S_ENDPGM
+    ;
+    ; PLAN-LABEL: name: swap_banks
+    ; PLAN: $vgpr0 = IMPLICIT_DEF
+    ; PLAN-NEXT: renamable $vgpr256 = IMPLICIT_DEF
+    ; PLAN: S_SET_VGPR_MSB
+    ; PLAN-NEXT: $vgpr1 = V_NOT_B32_e32 $vgpr257
+    ; PLAN-NEXT: $vgpr2 = V_NOT_B32_e32 $vgpr256
+    ; PLAN-NEXT: $vgpr3 = V_NOT_B32_e32 $vgpr257
+    ; PLAN-NEXT: S_SET_VGPR_MSB
+    ; PLAN-NEXT: $vgpr4 = V_NOT_B32_e32 killed $vgpr0
+    ; PLAN-NEXT: S_SET_VGPR_MSB
+    ; PLAN-NEXT: $vgpr5 = V_NOT_B32_e32 $vgpr257
+    ; PLAN-NEXT: $vgpr6 = V_NOT_B32_e32 killed $vgpr256
+    ; PLAN-NEXT: $vgpr7 = V_NOT_B32_e32 $vgpr257
+    ; PLAN-NEXT: S_ENDPGM
+    %0:vgpr_32 = IMPLICIT_DEF
+    %1:vgpr_32 = IMPLICIT_DEF
+    $vgpr1 = V_NOT_B32_e32 $vgpr257, implicit $exec
+    $vgpr2 = V_NOT_B32_e32 %1, implicit $exec
+    $vgpr3 = V_NOT_B32_e32 $vgpr257, implicit $exec
+    $vgpr4 = V_NOT_B32_e32 %0, implicit $exec
+    $vgpr5 = V_NOT_B32_e32 $vgpr257, implicit $exec
+    $vgpr6 = V_NOT_B32_e32 %1, implicit $exec
+    $vgpr7 = V_NOT_B32_e32 $vgpr257, implicit $exec
+    S_ENDPGM 0
+...
+---
+name: keep_commutable_layout
+tracksRegLiveness: true
+registers:
+  - { id: 0, class: vgpr_32, preferred-register: '$vgpr256' }
+  - { id: 1, class: vgpr_32 }
+body: |
+  bb.0:
+    liveins: $vgpr3, $vgpr258
+
+    ; The second add can swap its sources to keep the first add's mode.
+    ; Overestimating the original mapping would move %1 to bank 1 and
+    ; require another setter for the final add.
+    ; CHECK-LABEL: name: keep_commutable_layout
+    ; CHECK: $vgpr256 = IMPLICIT_DEF
+    ; CHECK-NEXT: renamable $vgpr0 = IMPLICIT_DEF
+    ; CHECK-NEXT: S_SET_VGPR_MSB 4,
+    ; CHECK-NEXT: $vgpr10 = V_ADD_F32_e64 0, $vgpr3, 0, $vgpr258
+    ; CHECK-NEXT: $vgpr11 = V_ADD_F32_e64 0, {{.*}}$vgpr0, 0, {{.*}}$vgpr256
+    ; CHECK-NEXT: $vgpr12 = V_ADD_F32_e64 0, {{.*}}$vgpr0, 0, $vgpr258
+    ; CHECK-NEXT: S_ENDPGM
+    %0:vgpr_32 = IMPLICIT_DEF
+    %1:vgpr_32 = IMPLICIT_DEF
+    $vgpr10 = V_ADD_F32_e64 0, $vgpr3, 0, $vgpr258, 0, 0, implicit $exec, implicit $mode
+    $vgpr11 = V_ADD_F32_e64 0, %0, 0, %1, 0, 0, implicit $exec, implicit $mode
+    $vgpr12 = V_ADD_F32_e64 0, %1, 0, $vgpr258, 0, 0, implicit $exec, implicit $mode
+    S_ENDPGM 0
+...
+---
+name: reject_small_setter_increase
+tracksRegLiveness: true
+machineFunctionInfo:
+  occupancy: 2
+registers:
+  - { id: 0, class: vgpr_32, preferred-register: '$vgpr256' }
+  - { id: 1, class: vgpr_32 }
+body: |
+  bb.0:
+    successors: %bb.1
+    liveins: $vgpr8, $vgpr257
+
+    ; Swapping the two VGPRs saves two setters in the loop but adds four here.
+    ; Keep the original assignment despite the higher loop frequency.
+    ; PLAN-LABEL: name: reject_small_setter_increase
+    ; PLAN: $vgpr256 = IMPLICIT_DEF
+    ; PLAN-NEXT: {{.*}}$vgpr0 = IMPLICIT_DEF
+    ; PLAN-NOT: S_SET_VGPR_MSB
+    ; PLAN: S_BRANCH %bb.1
+    %0:vgpr_32 = IMPLICIT_DEF
+    %1:vgpr_32 = IMPLICIT_DEF
+    $vgpr1 = V_NOT_B32_e32 %1, implicit $exec
+    $vgpr2 = V_NOT_B32_e32 $vgpr8, implicit $exec
+    $vgpr3 = V_NOT_B32_e32 %1, implicit $exec
+    $vgpr4 = V_NOT_B32_e32 $vgpr8, implicit $exec
+    S_BRANCH %bb.1
+
+  bb.1:
+    successors: %bb.1(0x78000000), %bb.2(0x08000000)
+    liveins: $vgpr257
+
+    $vgpr1 = V_NOT_B32_e32 $vgpr257, implicit $exec
+    $vgpr2 = V_NOT_B32_e32 %1, implicit $exec
+    $vgpr3 = V_NOT_B32_e32 $vgpr257, implicit $exec
+    $vgpr4 = V_NOT_B32_e32 %0, implicit $exec
+    $vgpr5 = V_NOT_B32_e32 $vgpr257, implicit $exec
+    $vgpr6 = V_NOT_B32_e32 %1, implicit $exec
+    $vgpr7 = V_NOT_B32_e32 $vgpr257, implicit $exec
+    S_CBRANCH_EXECNZ %bb.1, implicit $exec
+
+  bb.2:
+    S_ENDPGM 0
+...
+---
+name: skip_setreg_mode_variant
+tracksRegLiveness: true
+machineFunctionInfo:
+  occupancy: 2
+body: |
+  bb.0:
+    liveins: $vgpr256
+
+    ; The planner cannot score through this MODE write. Without it, the same
+    ; instruction sequence in choose_bank moves %0 to the high bank.
+    ; PLAN-LABEL: name: skip_setreg_mode_variant
+    ; PLAN: $vgpr0 = IMPLICIT_DEF
+    ; PLAN: $vgpr262 = V_NOT_B32_e32 {{.*}}$vgpr0
+    S_SETREG_IMM32_B32_mode 5, 6145, implicit-def $mode, implicit $mode
+    %0:vgpr_32 = IMPLICIT_DEF
+    $vgpr261 = V_NOT_B32_e32 $vgpr256, implicit $exec
+    $vgpr262 = V_NOT_B32_e32 %0, implicit $exec
+    $vgpr263 = V_NOT_B32_e32 $vgpr256, implicit $exec
+    S_ENDPGM 0, implicit $vgpr261, implicit $vgpr262, implicit $vgpr263
+...
+---
+name: allow_inline_load_wait
+tracksRegLiveness: true
+machineFunctionInfo:
+  occupancy: 2
+body: |
+  bb.0:
+    liveins: $vgpr256
+
+    ; A literal scalar load wait does not interrupt the high-bank sequence.
+    ; PLAN-LABEL: name: allow_inline_load_wait
+    ; PLAN: $vgpr262 = V_NOT_B32_e32 {{.*}}$vgpr257
+    ; PLAN-NEXT: INLINEASM &"s_wait_loadcnt 0"
+    ; PLAN-NEXT: $vgpr263 = V_NOT_B32_e32 {{.*}}$vgpr256
+    %0:vgpr_32 = IMPLICIT_DEF
+    $vgpr261 = V_NOT_B32_e32 $vgpr256, implicit $exec
+    $vgpr262 = V_NOT_B32_e32 %0, implicit $exec
+    INLINEASM &"s_wait_loadcnt 0", sideeffect attdialect
+    $vgpr263 = V_NOT_B32_e32 $vgpr256, implicit $exec
+    S_ENDPGM 0, implicit $vgpr261, implicit $vgpr262, implicit $vgpr263
+...
+---
+name: allow_inline_alu_with_lo256_vgprs
+tracksRegLiveness: true
+machineFunctionInfo:
+  occupancy: 2
+body: |
+  bb.0:
+    liveins: $vgpr256
+
+    ; The inline VALU has no modeled VGPR encoding slots. Preserve its
+    ; allocated operands and count the mode reset before it.
+    ; BASE-LABEL: name: allow_inline_alu_with_lo256_vgprs
+    ; BASE: INLINEASM &"v_mov_b32 $0, $1"{{.*}}reguse:VGPR_32, {{.*}}$vgpr1
+    ; PLAN-LABEL: name: allow_inline_alu_with_lo256_vgprs
+    ; PLAN: $vgpr262 = V_NOT_B32_e32 {{.*}}$vgpr257
+    ; PLAN-NEXT: $vgpr263 = V_NOT_B32_e32 {{.*}}$vgpr256
+    ; PLAN-NEXT: S_SET_VGPR_MSB {{[0-9]+}}
+    ; PLAN-NEXT: INLINEASM &"v_mov_b32 $0, $1"{{.*}}reguse:VGPR_32, {{.*}}$vgpr1
+    %0:vgpr_32 = IMPLICIT_DEF
+    %1:vgpr_32 = IMPLICIT_DEF
+    $vgpr261 = V_NOT_B32_e32 $vgpr256, implicit $exec
+    $vgpr262 = V_NOT_B32_e32 %0, implicit $exec
+    $vgpr263 = V_NOT_B32_e32 $vgpr256, implicit $exec
+    INLINEASM &"v_mov_b32 $0, $1", sideeffect attdialect, regdef:VGPR_32, def dead %2:vgpr_32, reguse:VGPR_32, %1
+    S_ENDPGM 0, implicit $vgpr261, implicit $vgpr262, implicit $vgpr263
+...
+---
+name: skip_inline_asm_using_high_vgpr
+tracksRegLiveness: true
+machineFunctionInfo:
+  occupancy: 2
+body: |
+  bb.0:
+    liveins: $vgpr256
+
+    ; PLAN-LABEL: name: skip_inline_asm_using_high_vgpr
+    ; PLAN: $vgpr262 = V_NOT_B32_e32 {{.*}}$vgpr0
+    ; PLAN: INLINEASM &"v_mov_b32 $0, $1"{{.*}}reguse:VGPR_32, {{.*}}$vgpr256
+    %0:vgpr_32 = IMPLICIT_DEF
+    $vgpr261 = V_NOT_B32_e32 $vgpr256, implicit $exec
+    $vgpr262 = V_NOT_B32_e32 %0, implicit $exec
+    $vgpr263 = V_NOT_B32_e32 $vgpr256, implicit $exec
+    INLINEASM &"v_mov_b32 $0, $1", sideeffect attdialect, regdef:VGPR_32, def dead %1:vgpr_32, reguse:VGPR_32, $vgpr256
+    S_ENDPGM 0, implicit $vgpr261, implicit $vgpr262, implicit $vgpr263
+...
+---
+name: allow_inline_asm_with_lo256_def
+tracksRegLiveness: true
+machineFunctionInfo:
+  occupancy: 2
+body: |
+  bb.0:
+    liveins: $vgpr256
+
+    ; The explicit inline asm output also triggers the lowering reset.
+    ; PLAN-LABEL: name: allow_inline_asm_with_lo256_def
+    ; PLAN: $vgpr262 = V_NOT_B32_e32 {{.*}}$vgpr257
+    ; PLAN-NEXT: $vgpr263 = V_NOT_B32_e32 {{.*}}$vgpr256
+    ; PLAN-NEXT: S_SET_VGPR_MSB
+    ; PLAN-NEXT: INLINEASM &"v_mov_b32 $0, 0"{{.*}}def dead {{.*}}$vgpr0
+    %0:vgpr_32 = IMPLICIT_DEF
+    $vgpr261 = V_NOT_B32_e32 $vgpr256, implicit $exec
+    $vgpr262 = V_NOT_B32_e32 %0, implicit $exec
+    $vgpr263 = V_NOT_B32_e32 $vgpr256, implicit $exec
+    INLINEASM &"v_mov_b32 $0, 0", sideeffect attdialect, regdef:VGPR_32, def dead %1:vgpr_32
+    S_ENDPGM 0, implicit $vgpr261, implicit $vgpr262, implicit $vgpr263
+...
+---
+name: score_scalar_to_vector_copy
+tracksRegLiveness: true
+machineFunctionInfo:
+  occupancy: 2
+body: |
+  bb.0:
+    liveins: $sgpr0, $vgpr256
+
+    ; The scalar-to-vector COPY will need a low destination bank after
+    ; expansion. Moving the preceding dead result cannot avoid that switch.
+    ; PLAN-LABEL: name: score_scalar_to_vector_copy
+    ; PLAN: dead {{.*}}$vgpr0 = V_NOT_B32_e32 $vgpr256
+    ; PLAN-NEXT: $vgpr1 = COPY $sgpr0
+    $vgpr261 = V_NOT_B32_e32 $vgpr256, implicit $exec
+    dead %0:vgpr_32 = V_NOT_B32_e32 $vgpr256, implicit $exec
+    $vgpr1 = COPY $sgpr0, implicit $exec
+    $vgpr262 = V_NOT_B32_e32 $vgpr256, implicit $exec
+    S_ENDPGM 0, implicit $vgpr261, implicit $vgpr262, implicit $vgpr1
+...
+---
+name: score_vector32_copy
+tracksRegLiveness: true
+machineFunctionInfo:
+  occupancy: 2
+body: |
+  bb.0:
+    liveins: $vgpr256
+
+    ; The vector copy constrains both source and destination banks.
+    ; PLAN-LABEL: name: score_vector32_copy
+    ; PLAN: dead {{.*}}$vgpr0 = V_NOT_B32_e32 $vgpr256
+    $vgpr261 = V_NOT_B32_e32 $vgpr256, implicit $exec
+    dead %0:vgpr_32 = V_NOT_B32_e32 $vgpr256, implicit $exec
+    $vgpr1 = COPY $vgpr256, implicit $exec
+    $vgpr262 = V_NOT_B32_e32 $vgpr256, implicit $exec
+    S_ENDPGM 0, implicit $vgpr261, implicit $vgpr262, implicit $vgpr1
+...
+---
+name: score_vector64_copy
+tracksRegLiveness: true
+machineFunctionInfo:
+  occupancy: 2
+body: |
+  bb.0:
+    liveins: $vgpr256_vgpr257
+
+    ; Score the move sequence selected for a 64-bit copy.
+    ; PLAN-LABEL: name: score_vector64_copy
+    ; PLAN: dead {{.*}}$vgpr0 = V_NOT_B32_e32 $vgpr256
+    $vgpr261 = V_NOT_B32_e32 $vgpr256, implicit $exec
+    dead %0:vgpr_32 = V_NOT_B32_e32 $vgpr256, implicit $exec
+    $vgpr2_vgpr3 = COPY $vgpr256_vgpr257, implicit $exec
+    $vgpr262 = V_NOT_B32_e32 $vgpr256, implicit $exec
+    S_ENDPGM 0, implicit $vgpr261, implicit $vgpr262, implicit $vgpr2_vgpr3
+...
+---
+name: score_vector16_copy
+tracksRegLiveness: true
+machineFunctionInfo:
+  occupancy: 2
+body: |
+  bb.0:
+    liveins: $vgpr256
+
+    ; True16 copies can select a different move encoding.
+    ; PLAN-LABEL: name: score_vector16_copy
+    ; PLAN: dead {{.*}}$vgpr0 = V_NOT_B32_e32 $vgpr256
+    $vgpr261 = V_NOT_B32_e32 $vgpr256, implicit $exec
+    dead %0:vgpr_32 = V_NOT_B32_e32 $vgpr256, implicit $exec
+    $vgpr1_lo16 = COPY $vgpr256_lo16, implicit $exec
+    $vgpr262 = V_NOT_B32_e32 $vgpr256, implicit $exec
+    S_ENDPGM 0, implicit $vgpr261, implicit $vgpr262, implicit $vgpr1_lo16
+...

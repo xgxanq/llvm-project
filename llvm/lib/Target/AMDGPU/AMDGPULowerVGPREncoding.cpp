@@ -42,6 +42,7 @@
 
 #include "AMDGPULowerVGPREncoding.h"
 #include "AMDGPU.h"
+#include "AMDGPUVGPRMSBMode.h"
 #include "GCNSubtarget.h"
 #include "SIDefines.h"
 #include "SIInstrInfo.h"
@@ -57,76 +58,11 @@ using namespace llvm;
 namespace {
 
 class AMDGPULowerVGPREncoding {
-  static constexpr unsigned OpNum = 4;
-  static constexpr unsigned BitsPerField = 2;
-  static constexpr unsigned NumFields = 4;
-  static constexpr unsigned ModeWidth = NumFields * BitsPerField;
+  using ModeTy = AMDGPU::VGPRMSBMode;
+  static constexpr unsigned ModeWidth = ModeTy::Width;
   static constexpr unsigned ModeMask = (1 << ModeWidth) - 1;
   static constexpr unsigned VGPRMSBShift =
       llvm::countr_zero_constexpr<unsigned>(AMDGPU::Hwreg::DST_VGPR_MSB);
-
-  struct OpMode {
-    // No MSBs set means they are not required to be of a particular value.
-    std::optional<unsigned> MSBits;
-
-    bool update(const OpMode &New, bool &Rewritten) {
-      bool Updated = false;
-      if (New.MSBits) {
-        if (*New.MSBits != MSBits.value_or(0)) {
-          Updated = true;
-          Rewritten |= MSBits.has_value();
-        }
-        MSBits = New.MSBits;
-      }
-      return Updated;
-    }
-  };
-
-  struct ModeTy {
-    OpMode Ops[OpNum];
-
-    bool update(const ModeTy &New, bool &Rewritten) {
-      bool Updated = false;
-      for (unsigned I : seq(OpNum))
-        Updated |= Ops[I].update(New.Ops[I], Rewritten);
-      return Updated;
-    }
-
-    unsigned encode() const {
-      // Layout: [src0 msb, src1 msb, src2 msb, dst msb].
-      unsigned V = 0;
-      for (const auto &[I, Op] : enumerate(Ops))
-        V |= Op.MSBits.value_or(0) << (I * 2);
-      return V;
-    }
-
-    void print(raw_ostream &OS) const {
-      static const char *FieldNames[] = {"src0", "src1", "src2", "dst"};
-      OS << '{';
-      for (const auto &[I, Op] : enumerate(Ops)) {
-        if (I)
-          OS << ", ";
-        OS << FieldNames[I] << '=';
-        if (Op.MSBits)
-          OS << *Op.MSBits;
-        else
-          OS << '?';
-      }
-      OS << '}';
-    }
-
-    // Check if this mode is compatible with required \p NewMode without
-    // modification.
-    bool isCompatible(const ModeTy NewMode) const {
-      for (unsigned I : seq(OpNum)) {
-        if (!NewMode.Ops[I].MSBits.has_value())
-          continue;
-        if (Ops[I].MSBits.value_or(0) != NewMode.Ops[I].MSBits.value_or(0))
-          return false;
-      }
-      return true;
-    }
-  };
 
 public:
   bool run(MachineFunction &MF);
@@ -166,24 +102,13 @@ private:
   /// Reset mode to default.
   void resetMode(MachineBasicBlock::instr_iterator I) {
     ModeTy Mode;
-    for (OpMode &Op : Mode.Ops)
+    for (auto &Op : Mode.Ops)
       Op.MSBits = 0;
     setMode(Mode, I);
   }
 
-  /// If \p MO references VGPRs, return the MSBs. Otherwise, return nullopt.
-  std::optional<unsigned> getMSBs(const MachineOperand &MO) const;
-
-  /// Handle single \p MI. \return true if changed.
+  /// Handle a single instruction. Return true if it changed.
   bool runOnMachineInstr(MachineInstr &MI);
-
-  /// Compute the mode for a single \p MI given \p Ops operands
-  /// bit mapping. Optionally takes second array \p Ops2 for VOPD.
-  /// If provided and an operand from \p Ops is not a VGPR, then \p Ops2
-  /// is checked.
-  void computeMode(ModeTy &NewMode, const MachineInstr &MI,
-                   const AMDGPU::OpName Ops[OpNum],
-                   const AMDGPU::OpName *Ops2 = nullptr);
 
   /// Check if an instruction \p I is within a clause and returns a suitable
   /// iterator to insert mode change. It may also modify the S_CLAUSE
@@ -274,72 +199,11 @@ bool AMDGPULowerVGPREncoding::setMode(ModeTy NewMode,
   return true;
 }
 
-std::optional<unsigned>
-AMDGPULowerVGPREncoding::getMSBs(const MachineOperand &MO) const {
-  if (!MO.isReg())
-    return std::nullopt;
-
-  MCRegister Reg = MO.getReg();
-  const TargetRegisterClass *RC = TRI->getPhysRegBaseClass(Reg);
-  if (!RC || !TRI->isVGPRClass(RC))
-    return std::nullopt;
-
-  unsigned Idx = TRI->getHWRegIndex(Reg);
-  return Idx >> 8;
-}
-
-void AMDGPULowerVGPREncoding::computeMode(ModeTy &NewMode,
-                                          const MachineInstr &MI,
-                                          const AMDGPU::OpName Ops[OpNum],
-                                          const AMDGPU::OpName *Ops2) {
-  NewMode = {};
-
-  for (unsigned I = 0; I < OpNum; ++I) {
-    const MachineOperand *Op = TII->getNamedOperand(MI, Ops[I]);
-
-    std::optional<unsigned> MSBits;
-    if (Op)
-      MSBits = getMSBs(*Op);
-
-#if !defined(NDEBUG)
-    if (MSBits.has_value() && Ops2) {
-      const MachineOperand *Op2 = TII->getNamedOperand(MI, Ops2[I]);
-      if (Op2) {
-        std::optional<unsigned> MSBits2;
-        MSBits2 = getMSBs(*Op2);
-        if (MSBits2.has_value() && MSBits != MSBits2)
-          llvm_unreachable("Invalid VOPD pair was created");
-      }
-    }
-#endif
-
-    if (!MSBits.has_value() && Ops2) {
-      Op = TII->getNamedOperand(MI, Ops2[I]);
-      if (Op)
-        MSBits = getMSBs(*Op);
-    }
-
-    if (!MSBits.has_value())
-      continue;
-
-    // Skip tied uses of src2 of VOP2, these will be handled along with defs and
-    // only vdst bit affects these operands. We cannot skip tied uses of VOP3,
-    // these uses are real even if must match the vdst.
-    if (Ops[I] == AMDGPU::OpName::src2 && !Op->isDef() && Op->isTied() &&
-        (SIInstrInfo::isVOP2(MI) ||
-         (SIInstrInfo::isVOP3(MI) &&
-          TII->hasVALU32BitEncoding(MI.getOpcode()))))
-      continue;
-
-    NewMode.Ops[I].MSBits = MSBits.value();
-  }
-}
-
 bool AMDGPULowerVGPREncoding::runOnMachineInstr(MachineInstr &MI) {
   auto Ops = AMDGPU::getVGPRLoweringOperandTables(MI.getDesc());
   if (Ops.first) {
-    ModeTy NewMode;
-    computeMode(NewMode, MI, Ops.first, Ops.second);
+    ModeTy NewMode =
+        AMDGPU::getVGPRMSBMode(MI, *TII, *TRI, Ops.first, Ops.second);
     LLVM_DEBUG({
       dbgs() << "  runOnMachineInstr: ";
       MI.print(dbgs());
@@ -349,8 +213,8 @@ bool AMDGPULowerVGPREncoding::runOnMachineInstr(MachineInstr &MI) {
     });
     if (!CurrentMode.isCompatible(NewMode) && MI.isCommutable() &&
         TII->commuteInstruction(MI)) {
-      ModeTy NewModeCommuted;
-      computeMode(NewModeCommuted, MI, Ops.first, Ops.second);
+      ModeTy NewModeCommuted =
+          AMDGPU::getVGPRMSBMode(MI, *TII, *TRI, Ops.first, Ops.second);
       LLVM_DEBUG({
         dbgs() << "    commuted NewMode=";
         NewModeCommuted.print(dbgs());

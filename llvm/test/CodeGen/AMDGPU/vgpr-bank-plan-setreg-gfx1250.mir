@@ -1,0 +1,36 @@
+# REQUIRES: asserts
+# RUN: llc -mtriple=amdgpu12.50-amd-amdhsa -verify-machineinstrs -amdgpu-vgpr-bank-plan -amdgpu-vgpr-bank-plan-block-frequency=false -debug-only=amdgpu-plan-vgpr-banks -start-before=greedy -stop-before=amdgpu-mark-last-scratch-load %s -o %t.mir 2>&1 | FileCheck %s --check-prefix=SCORE
+# RUN: llc -mtriple=amdgpu12.50-amd-amdhsa -verify-machineinstrs -run-pass=amdgpu-lower-vgpr-encoding %t.mir -o - | FileCheck %s --check-prefix=LOWER
+
+# The FP16_OVFL write preserves the current VGPR MSBs, but prevents the src1
+# MSBs required by the add from piggybacking on the preceding setter.
+# SCORE: fp16_overflow_scoring: final bank cost 2
+# LOWER-LABEL: name: fp16_overflow_scoring
+# LOWER: S_SET_VGPR_MSB
+# LOWER-NOT: S_SET_VGPR_MSB
+# LOWER: S_SETREG_IMM32_B32_mode
+# LOWER-NEXT: S_NOP 0
+# LOWER-NEXT: S_SET_VGPR_MSB
+# LOWER-NOT: S_SET_VGPR_MSB
+# LOWER: S_ENDPGM
+
+--- |
+  define amdgpu_kernel void @fp16_overflow_scoring() #0 { ret void }
+  attributes #0 = { "amdgpu-flat-work-group-size"="32,32" "amdgpu-waves-per-eu"="1,2" }
+...
+---
+name: fp16_overflow_scoring
+tracksRegLiveness: true
+machineFunctionInfo:
+  occupancy: 2
+body: |
+  bb.0:
+    liveins: $vgpr256, $vgpr257
+
+    %0:vgpr_32 = IMPLICIT_DEF
+    $vgpr1 = V_NOT_B32_e32 %0, implicit $exec
+    $vgpr261 = V_NOT_B32_e32 $vgpr256, implicit $exec
+    S_SETREG_IMM32_B32_mode 0, 1473, implicit-def $mode, implicit $mode
+    $vgpr262 = V_ADD_F32_e64 0, $vgpr256, 0, $vgpr257, 0, 0, implicit $exec, implicit $mode
+    S_ENDPGM 0, implicit $vgpr1, implicit $vgpr261, implicit $vgpr262
+...
