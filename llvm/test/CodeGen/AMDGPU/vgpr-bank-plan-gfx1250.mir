@@ -1,6 +1,7 @@
 # RUN: llc -mtriple=amdgpu12.50-amd-amdhsa -verify-machineinstrs -passes=greedy,virt-reg-rewriter,amdgpu-lower-vgpr-encoding %s -o - | FileCheck %s --check-prefixes=BASE,CHECK
 # RUN: llc -mtriple=amdgpu12.50-amd-amdhsa -verify-machineinstrs -amdgpu-vgpr-bank-plan -start-before=greedy -stop-before=amdgpu-mark-last-scratch-load %s -o %t.mir
 # RUN: llc -mtriple=amdgpu12.50-amd-amdhsa -verify-machineinstrs -run-pass=amdgpu-lower-vgpr-encoding %t.mir -o - | FileCheck %s --check-prefixes=PLAN,CHECK
+# RUN: llc -mtriple=amdgpu12.50-amd-amdhsa -verify-machineinstrs -run-pass=gcn-create-vopd %t.mir -o - | FileCheck %s --check-prefix=PAIR
 
 --- |
   define amdgpu_kernel void @choose_bank() #0 { ret void }
@@ -18,6 +19,10 @@
   define amdgpu_kernel void @score_vector32_copy() #0 { ret void }
   define amdgpu_kernel void @score_vector64_copy() #0 { ret void }
   define amdgpu_kernel void @score_vector16_copy() #1 { ret void }
+  define amdgpu_kernel void @avoid_valu_read_bank_conflict() #0 { ret void }
+  define amdgpu_kernel void @avoid_read_bank_conflict_with_selector() #0 { ret void }
+  define amdgpu_kernel void @prefer_valu_pair_over_local_read_banks() #0 { ret void }
+  define amdgpu_kernel void @ignore_read_banks_of_paired_valu() #0 { ret void }
 
   attributes #0 = { "amdgpu-flat-work-group-size"="32,32" "amdgpu-waves-per-eu"="1,2" }
   attributes #1 = { "amdgpu-flat-work-group-size"="32,32" "amdgpu-waves-per-eu"="1,2" "target-features"="+real-true16" }
@@ -175,11 +180,13 @@ body: |
     ; Overestimating the original mapping would move %1 to bank 1 and
     ; require another setter for the final add.
     ; CHECK-LABEL: name: keep_commutable_layout
-    ; CHECK: $vgpr256 = IMPLICIT_DEF
+    ; BASE: $vgpr256 = IMPLICIT_DEF
+    ; PLAN: $vgpr257 = IMPLICIT_DEF
     ; CHECK-NEXT: renamable $vgpr0 = IMPLICIT_DEF
     ; CHECK-NEXT: S_SET_VGPR_MSB 4,
     ; CHECK-NEXT: $vgpr10 = V_ADD_F32_e64 0, $vgpr3, 0, $vgpr258
-    ; CHECK-NEXT: $vgpr11 = V_ADD_F32_e64 0, {{.*}}$vgpr0, 0, {{.*}}$vgpr256
+    ; BASE-NEXT: $vgpr11 = V_ADD_F32_e64 0, {{.*}}$vgpr0, 0, {{.*}}$vgpr256
+    ; PLAN-NEXT: $vgpr11 = V_ADD_F32_e64 0, {{.*}}$vgpr0, 0, {{.*}}$vgpr257
     ; CHECK-NEXT: $vgpr12 = V_ADD_F32_e64 0, {{.*}}$vgpr0, 0, $vgpr258
     ; CHECK-NEXT: S_ENDPGM
     %0:vgpr_32 = IMPLICIT_DEF
@@ -415,4 +422,96 @@ body: |
     $vgpr1_lo16 = COPY $vgpr256_lo16, implicit $exec
     $vgpr262 = V_NOT_B32_e32 $vgpr256, implicit $exec
     S_ENDPGM 0, implicit $vgpr261, implicit $vgpr262, implicit $vgpr1_lo16
+...
+---
+name: avoid_valu_read_bank_conflict
+tracksRegLiveness: true
+machineFunctionInfo:
+  occupancy: 2
+body: |
+  bb.0:
+    liveins: $vgpr8, $vgpr18
+
+    ; v0 and v8 need the same SRAM read bank. v4 keeps the selector at 0.
+    ; BASE-LABEL: name: avoid_valu_read_bank_conflict
+    ; BASE-NOT: S_SET_VGPR_MSB
+    ; BASE: $vgpr3 = V_FMA_F32_e64 0, {{.*}}$vgpr0, 0, $vgpr8, 0, $vgpr18
+    ; BASE-NOT: S_SET_VGPR_MSB
+    ; BASE: S_ENDPGM
+    ;
+    ; PLAN-LABEL: name: avoid_valu_read_bank_conflict
+    ; PLAN-NOT: S_SET_VGPR_MSB
+    ; PLAN: $vgpr3 = V_FMA_F32_e64 0, {{.*}}$vgpr4, 0, $vgpr8, 0, $vgpr18
+    ; PLAN-NOT: S_SET_VGPR_MSB
+    ; PLAN: S_ENDPGM
+    %0:vgpr_32 = IMPLICIT_DEF
+    $vgpr3 = V_FMA_F32_e64 0, %0, 0, $vgpr8, 0, $vgpr18, 0, 0, implicit $exec, implicit $mode
+    S_ENDPGM 0, implicit $vgpr3
+...
+---
+name: avoid_read_bank_conflict_with_selector
+tracksRegLiveness: true
+machineFunctionInfo:
+  occupancy: 2
+registers:
+  - { id: 0, class: vgpr_32, preferred-register: '$vgpr256' }
+body: |
+  bb.0:
+    liveins: $vgpr264, $vgpr274
+
+    ; The high bank layout already uses one setter. Changing the low bits
+    ; of %0 avoids the read conflict with v264 and preserves that setter.
+    ; BASE-LABEL: name: avoid_read_bank_conflict_with_selector
+    ; BASE: S_SET_VGPR_MSB 85
+    ; BASE-NEXT: $vgpr259 = V_FMA_F32_e64 0, {{.*}}$vgpr256, 0, $vgpr264, 0, $vgpr274
+    ; BASE-NEXT: S_ENDPGM
+    ;
+    ; PLAN-LABEL: name: avoid_read_bank_conflict_with_selector
+    ; PLAN: S_SET_VGPR_MSB 85
+    ; PLAN-NEXT: $vgpr259 = V_FMA_F32_e64 0, {{.*}}$vgpr260, 0, $vgpr264, 0, $vgpr274
+    ; PLAN-NEXT: S_ENDPGM
+    %0:vgpr_32 = IMPLICIT_DEF
+    $vgpr259 = V_FMA_F32_e64 0, %0, 0, $vgpr264, 0, $vgpr274, 0, 0, implicit $exec, implicit $mode
+    S_ENDPGM 0, implicit $vgpr259
+...
+---
+name: prefer_valu_pair_over_local_read_banks
+tracksRegLiveness: true
+machineFunctionInfo:
+  occupancy: 2
+body: |
+  bb.0:
+    liveins: $vgpr8, $vgpr12, $vgpr18
+
+    ; Moving v0 to v4 removes the potential SRAM conflict in the first
+    ; instruction, while v1 also makes the two instructions pairable.
+    ; BASE-LABEL: name: prefer_valu_pair_over_local_read_banks
+    ; BASE: $vgpr2 = V_SUB_F32_e32 {{.*}}$vgpr0, $vgpr8
+    ; PLAN-LABEL: name: prefer_valu_pair_over_local_read_banks
+    ; PLAN: $vgpr2 = V_SUB_F32_e32 {{.*}}$vgpr1, $vgpr8
+    ; PAIR-LABEL: name: prefer_valu_pair_over_local_read_banks
+    ; PAIR: $vgpr2, $vgpr3 = V_DUAL_SUB_F32_e32_X_MUL_F32_e32_gfx1250 {{.*}}$vgpr1, $vgpr8, $vgpr12, $vgpr18
+    %0:vgpr_32 = IMPLICIT_DEF
+    $vgpr2 = V_SUB_F32_e32 %0, $vgpr8, implicit $mode, implicit $exec
+    $vgpr3 = V_MUL_F32_e32 $vgpr12, $vgpr18, implicit $mode, implicit $exec
+    S_ENDPGM 0, implicit $vgpr2, implicit $vgpr3
+...
+---
+name: ignore_read_banks_of_paired_valu
+tracksRegLiveness: true
+machineFunctionInfo:
+  occupancy: 2
+body: |
+  bb.0:
+    liveins: $vgpr8, $vgpr10, $vgpr19
+
+    ; v0 and v8 share an SRAM read bank, but this pair is already legal.
+    ; CHECK-LABEL: name: ignore_read_banks_of_paired_valu
+    ; CHECK: $vgpr2 = V_SUB_F32_e32 {{.*}}$vgpr0, $vgpr8
+    ; PAIR-LABEL: name: ignore_read_banks_of_paired_valu
+    ; PAIR: $vgpr2, $vgpr3 = V_DUAL_SUB_F32_e32_X_MUL_F32_e32_gfx1250 {{.*}}$vgpr0, $vgpr8, $vgpr10, $vgpr19
+    %0:vgpr_32 = IMPLICIT_DEF
+    $vgpr2 = V_SUB_F32_e32 %0, $vgpr8, implicit $mode, implicit $exec
+    $vgpr3 = V_MUL_F32_e32 $vgpr10, $vgpr19, implicit $mode, implicit $exec
+    S_ENDPGM 0, implicit $vgpr2, implicit $vgpr3
 ...

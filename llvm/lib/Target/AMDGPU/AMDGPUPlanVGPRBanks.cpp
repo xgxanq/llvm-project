@@ -10,6 +10,7 @@
 #include "AMDGPU.h"
 #include "AMDGPUVGPRMSBMode.h"
 #include "GCNSubtarget.h"
+#include "GCNVOPDUtils.h"
 #include "Utils/AMDGPUBaseInfo.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/DynamicAPInt.h"
@@ -19,12 +20,14 @@
 #include "llvm/CodeGen/LiveIntervals.h"
 #include "llvm/CodeGen/LiveRegMatrix.h"
 #include "llvm/CodeGen/MachineBlockFrequencyInfo.h"
+#include "llvm/CodeGen/MachineInstrBundle.h"
 #include "llvm/CodeGen/MachineLoopInfo.h"
 #include "llvm/CodeGen/RegisterClassInfo.h"
 #include "llvm/CodeGen/VirtRegMap.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/MathExtras.h"
+#include "llvm/Target/TargetMachine.h"
 #include <optional>
 
 using namespace llvm;
@@ -40,6 +43,8 @@ using PhysAssignment = std::pair<Register, MCRegister>;
 class VGPRBankPlanner {
   using ModeTy = AMDGPU::VGPRMSBMode;
   static constexpr unsigned BankSize = AMDGPU::VGPRMSBBankSize;
+  // GFX1250 VGPR SRAM read banks are indexed by VGPR address bits [2:0].
+  static constexpr unsigned NumReadBanks = 8;
   static constexpr unsigned MaxRefinementRounds = 3;
   static constexpr unsigned MaxSwapChecks = 512;
   static constexpr int64_t SmallSetterChange = 10;
@@ -74,6 +79,22 @@ class VGPRBankPlanner {
     int64_t OutsideLoops = 0;
   };
 
+  struct BlockVALUScore {
+    unsigned Pairs = 0;
+    unsigned Conflicts = 0;
+  };
+
+  struct VALUScore {
+    DynamicAPInt Pairs;
+    DynamicAPInt Conflicts;
+
+    bool betterThan(const VALUScore &Other) const {
+      if (Pairs != Other.Pairs)
+        return Pairs > Other.Pairs;
+      return Conflicts < Other.Conflicts;
+    }
+  };
+
   MachineFunction &MF;
   VirtRegMap &VRM;
   LiveIntervals &LIS;
@@ -90,12 +111,17 @@ class VGPRBankPlanner {
   SmallVector<SmallVector<ScoredInstruction, 0>, 0> BlockInstructions;
   // Setter counts for the current complete assignment, indexed by block ID.
   SmallVector<unsigned, 0> BlockCosts;
+  SmallVector<std::optional<BlockVALUScore>, 0> BlockVALUScores;
+  bool EnableVOPD = false;
 
-  MCRegister getAllocatedPhysReg(const MachineOperand &MO) const {
+  MCRegister
+  getAllocatedPhysReg(const MachineOperand &MO,
+                      ArrayRef<PhysAssignment> Overrides = {}) const {
     Register Reg = MO.getReg();
     if (!Reg)
       return {};
-    MCRegister Phys = Reg.isPhysical() ? Reg.asMCReg() : VRM.getPhys(Reg);
+    MCRegister Phys =
+        Reg.isPhysical() ? Reg.asMCReg() : resolveRegister(Reg, Overrides);
     if (Phys && MO.getSubReg())
       Phys = TRI.getSubReg(Phys, MO.getSubReg());
     return Phys;
@@ -397,6 +423,203 @@ class VGPRBankPlanner {
     return {};
   }
 
+  unsigned getVGPRLimit() const {
+    unsigned Limit = 0;
+    for (MCPhysReg Phys : RCI.getOrder(&AMDGPU::VGPR_32RegClass))
+      if (Matrix.isPhysRegUsed(Phys) ||
+          MRI.isPhysRegUsed(Phys, /*SkipRegMaskTest=*/true))
+        Limit = std::max(Limit, TRI.getHWRegIndex(Phys) + 1);
+    return Limit;
+  }
+
+  bool isReadBankInstruction(const MachineInstr &MI) const {
+    return !MI.isBundled() && !TII.isDPP(MI) &&
+           !AMDGPU::isTrue16Inst(MI.getOpcode()) &&
+           TII.isVALU(MI, /*AllowLDSDMA=*/false) &&
+           (TII.isVOP1(MI) || TII.isVOP2(MI) || TII.isVOPC(MI) ||
+            TII.isVOP3(MI) || TII.isVOP3P(MI));
+  }
+
+  unsigned scoreReadBanks(const MachineInstr &MI,
+                          ArrayRef<PhysAssignment> Overrides) const {
+    if (!isReadBankInstruction(MI))
+      return 0;
+    SmallSetVector<unsigned, 3> Sources;
+    for (const MachineOperand &MO : MI.operands()) {
+      if (!MO.isReg() || !MO.getReg() ||
+          !TRI.isVectorRegister(MRI, MO.getReg()))
+        continue;
+
+      // Model only ordinary DWORD accesses. Half-register and wider accesses
+      // may need extra reads or use multiple passes.
+      MCRegister Phys = getAllocatedPhysReg(MO, Overrides);
+      if (MO.isImplicit() || !AMDGPU::VGPR_32RegClass.contains(Phys))
+        return 0;
+      if (MO.isUse() && !MO.isUndef())
+        Sources.insert(TRI.getHWRegIndex(Phys));
+    }
+    unsigned Reads[NumReadBanks] = {};
+    for (unsigned Index : Sources)
+      ++Reads[Index % NumReadBanks];
+    // Count potentially serialized SRAM reads if no source is cached or
+    // forwarded. A repeated read of the same VGPR needs only one value.
+    return std::max(1u, *llvm::max_element(Reads)) - 1;
+  }
+
+  MachineInstr *projectInstruction(const MachineInstr &MI,
+                                   ArrayRef<PhysAssignment> Overrides) {
+    MachineInstr *Projected = MF.CloneMachineInstr(&MI);
+    for (MachineOperand &MO : Projected->operands()) {
+      if (!MO.isReg() || !MO.getReg().isVirtual())
+        continue;
+      MCRegister Phys = resolveRegister(MO.getReg(), Overrides);
+      if (!Phys) {
+        MF.deleteMachineInstr(Projected);
+        return nullptr;
+      }
+      MO.substPhysReg(Phys, TRI);
+    }
+    Scratch->push_back(Projected);
+    return Projected;
+  }
+
+  bool canPair(const MachineInstr &First, const MachineInstr &Second,
+               ArrayRef<PhysAssignment> Overrides) {
+    if (!EnableVOPD || First.isBundled() || Second.isBundled())
+      return false;
+    const auto &ST = MF.getSubtarget<GCNSubtarget>();
+    unsigned Family = AMDGPU::getVOPDEncodingFamily(ST);
+    auto CanPairOpcodes = [&](bool Extended) {
+      auto A = AMDGPU::getCanBeVOPD(First.getOpcode(), Family, Extended);
+      auto B = AMDGPU::getCanBeVOPD(Second.getOpcode(), Family, Extended);
+      return (A.X && B.Y) || (A.Y && B.X);
+    };
+    if (!CanPairOpcodes(false) && !(ST.hasVOPD3() && CanPairOpcodes(true)))
+      return false;
+
+    auto Clear = scope_exit([&] { Scratch->clear(); });
+    MachineInstr *A = projectInstruction(First, Overrides);
+    MachineInstr *B = projectInstruction(Second, Overrides);
+    if (!A || !B)
+      return false;
+    auto Match = tryMatchVOPDPair(TII, *A, *B);
+    // A late literal fixup also needs a free scalar register and adds a move.
+    return Match && Match->LiteralFixups.empty();
+  }
+
+  BlockVALUScore scoreBlockVALU(const MachineBasicBlock &MBB,
+                                ArrayRef<PhysAssignment> Overrides) {
+    BlockVALUScore Score;
+    // Every candidate covers two adjacent instructions. Choosing the
+    // leftmost available edge maximizes the number of disjoint pairs.
+    for (auto I = MBB.begin(), E = MBB.end(); I != E;) {
+      const MachineInstr &MI = *I;
+      I = next_nodbg(I, E);
+      if (MI.isDebugInstr())
+        continue;
+      if (I != E && canPair(MI, *I, Overrides)) {
+        ++Score.Pairs;
+        I = next_nodbg(I, E);
+      } else {
+        Score.Conflicts += scoreReadBanks(MI, Overrides);
+      }
+    }
+    return Score;
+  }
+
+  VALUScore scoreVALU(ArrayRef<const MachineBasicBlock *> Blocks,
+                      ArrayRef<PhysAssignment> Overrides = {}) {
+    VALUScore Score;
+    for (const MachineBasicBlock *MBB : Blocks) {
+      unsigned Number = MBB->getNumber();
+      auto &Cached = BlockVALUScores[Number];
+      BlockVALUScore BlockScore;
+      if (Overrides.empty()) {
+        if (!Cached)
+          Cached = scoreBlockVALU(*MBB, {});
+        BlockScore = *Cached;
+      } else {
+        BlockScore = scoreBlockVALU(*MBB, Overrides);
+      }
+      Score.Pairs += Weights[Number] * DynamicAPInt(BlockScore.Pairs);
+      Score.Conflicts += Weights[Number] * DynamicAPInt(BlockScore.Conflicts);
+    }
+    return Score;
+  }
+
+  VALUScore scoreVALUChange(ArrayRef<const MachineBasicBlock *> Blocks,
+                            ArrayRef<PhysAssignment> Overrides) {
+    VALUScore Before = scoreVALU(Blocks);
+    VALUScore After = scoreVALU(Blocks, Overrides);
+    return {After.Pairs - Before.Pairs, After.Conflicts - Before.Conflicts};
+  }
+
+  bool improveVALU() {
+    bool Changed = false;
+    for (const Unit &U : Units) {
+      if (U.Width != 1)
+        continue;
+      Register Reg = U.Range->reg();
+      if (none_of(MRI.reg_nodbg_instructions(Reg), [&](const MachineInstr &MI) {
+            return isReadBankInstruction(MI) ||
+                   (EnableVOPD && TII.isVALU(MI, /*AllowLDSDMA=*/false));
+          }))
+        continue;
+      MCRegister From = VRM.getPhys(Reg);
+      const VALUScore OriginalScore = scoreVALU(U.Blocks);
+      VALUScore BestScore = OriginalScore;
+      if (!EnableVOPD && BestScore.Conflicts == 0)
+        continue;
+
+      unsigned Bank = getVGPREncodingMSBs(From, TRI);
+      unsigned FromReadBank = TRI.getHWRegIndex(From) % NumReadBanks;
+      BitVector Tested(NumReadBanks);
+      Tested.set(FromReadBank);
+      MCRegister Best;
+      for (MCPhysReg Phys : RCI.getOrder(U.RC)) {
+        if (getVGPREncodingMSBs(Phys, TRI) != Bank || !fitsBudget(U, Phys))
+          continue;
+        unsigned ReadBank = TRI.getHWRegIndex(Phys) % NumReadBanks;
+        if (Tested.test(ReadBank) ||
+            Matrix.checkInterference(*U.Range, Phys) != LiveRegMatrix::IK_Free)
+          continue;
+        Tested.set(ReadBank);
+        VALUScore Score = scoreVALU(U.Blocks, {{Reg, Phys}});
+        bool KeepsLowBits = (FromReadBank & 3) == (ReadBank & 3);
+        bool PreferLowBits =
+            Best && KeepsLowBits &&
+            (TRI.getHWRegIndex(Best) & 3) != (FromReadBank & 3) &&
+            !BestScore.betterThan(Score);
+        if (!Score.betterThan(BestScore) && !PreferLowBits)
+          continue;
+        // Changing a physical operand can affect whether lowering commutes an
+        // instruction. Keep the setter count of every affected block.
+        if (VGPRLimit > BankSize && any_of(U.Blocks, [&](const auto *MBB) {
+              return score(*MBB, {{Reg, Phys}}) != BlockCosts[MBB->getNumber()];
+            }))
+          continue;
+        Best = Phys;
+        BestScore = Score;
+        if (Tested.all())
+          break;
+      }
+      if (!Best)
+        continue;
+      Matrix.unassign(*U.Range);
+      Matrix.assign(*U.Range, Best);
+      for (const MachineBasicBlock *MBB : U.Blocks)
+        BlockVALUScores[MBB->getNumber()].reset();
+      LLVM_DEBUG(dbgs() << "Recolored " << printReg(Reg) << " from "
+                        << printReg(From, &TRI) << " to "
+                        << printReg(Best, &TRI)
+                        << (BestScore.Pairs > OriginalScore.Pairs
+                                ? " for VOPD\n"
+                                : " for VGPR read banks\n"));
+      Changed = true;
+    }
+    return Changed;
+  }
+
   void removeAssignments() {
     for (const Unit &U : Units)
       if (VRM.hasPhys(U.Range->reg()))
@@ -443,6 +666,35 @@ class VGPRBankPlanner {
     MCRegister Best;
     const Unit *BestPeer = nullptr;
     DynamicAPInt BestGain;
+    std::optional<VALUScore> BestVALU;
+    auto IsBetter = [&](const DynamicAPInt &Gain,
+                        ArrayRef<const MachineBasicBlock *> Blocks,
+                        ArrayRef<PhysAssignment> Overrides) {
+      if (Gain != BestGain) {
+        if (Gain < BestGain)
+          return false;
+        BestVALU.reset();
+        return true;
+      }
+      if (!Best)
+        return false;
+      if (!BestVALU) {
+        SmallSetVector<const MachineBasicBlock *, 8> BestBlocks(from_range,
+                                                                U.Blocks);
+        SmallVector<PhysAssignment, 2> BestAssignments = {
+            {U.Range->reg(), Best}};
+        if (BestPeer) {
+          BestBlocks.set_union(BestPeer->Blocks);
+          BestAssignments.push_back({BestPeer->Range->reg(), From});
+        }
+        BestVALU = scoreVALUChange(BestBlocks.getArrayRef(), BestAssignments);
+      }
+      VALUScore VALU = scoreVALUChange(Blocks, Overrides);
+      if (!VALU.betterThan(*BestVALU))
+        return false;
+      BestVALU = VALU;
+      return true;
+    };
 
     for (unsigned Bank : seq(divideCeil(VGPRLimit, BankSize))) {
       if (Bank == CurrentBank)
@@ -453,7 +705,7 @@ class VGPRBankPlanner {
         if (!Candidate)
           continue;
         DynamicAPInt Gain = CurrentCost.Weighted - Candidate->Weighted;
-        if (Gain > BestGain) {
+        if (IsBetter(Gain, U.Blocks, {{U.Range->reg(), Phys}})) {
           Best = Phys;
           BestGain = Gain;
         }
@@ -485,7 +737,7 @@ class VGPRBankPlanner {
       if (!Candidate)
         continue;
       DynamicAPInt Gain = Baseline.Weighted - Candidate->Weighted;
-      if (Gain <= BestGain)
+      if (Gain < BestGain || Gain == 0)
         continue;
 
       Matrix.unassign(*U.Range);
@@ -496,7 +748,9 @@ class VGPRBankPlanner {
           Matrix.checkInterference(*Peer.Range, From) == LiveRegMatrix::IK_Free;
       Matrix.assign(*U.Range, From);
       Matrix.assign(*Peer.Range, Other);
-      if (Fits) {
+      if (Fits &&
+          IsBetter(Gain, Blocks.getArrayRef(),
+                   {{U.Range->reg(), Other}, {Peer.Range->reg(), From}})) {
         Best = Other;
         BestPeer = &Peer;
         BestGain = Gain;
@@ -520,8 +774,10 @@ class VGPRBankPlanner {
                                                                U.Blocks);
     if (BestPeer)
       ChangedBlocks.set_union(BestPeer->Blocks);
-    for (const MachineBasicBlock *MBB : ChangedBlocks)
+    for (const MachineBasicBlock *MBB : ChangedBlocks) {
       BlockCosts[MBB->getNumber()] = score(*MBB, {});
+      BlockVALUScores[MBB->getNumber()].reset();
+    }
     return true;
   }
 
@@ -544,12 +800,7 @@ public:
       }
     }
 
-    for (MCPhysReg Phys : RCI.getOrder(&AMDGPU::VGPR_32RegClass))
-      if (Matrix.isPhysRegUsed(Phys) ||
-          MRI.isPhysRegUsed(Phys, /*SkipRegMaskTest=*/true))
-        VGPRLimit = std::max(VGPRLimit, TRI.getHWRegIndex(Phys) + 1);
-    if (VGPRLimit <= BankSize)
-      return false;
+    VGPRLimit = getVGPRLimit();
 
     // A write to FP16_OVFL alone preserves all VGPR MSB selectors.
     constexpr unsigned FP16Overflow =
@@ -575,6 +826,12 @@ public:
     scope_exit DeleteScratch([&] { MF.deleteMachineBasicBlock(Scratch); });
 
     const GCNSubtarget &ST = MF.getSubtarget<GCNSubtarget>();
+    EnableVOPD = AMDGPU::hasVOPD(ST) && ST.isWave32() &&
+                 valueOr(ST.getCLOpts().enable_vopd,
+                         MF.getTarget().getOptLevel() >= CodeGenOptLevel::Less);
+    BlockVALUScores.resize(MF.getNumBlockIDs());
+    if (VGPRLimit <= BankSize)
+      return improveVALU();
     BlockInstructions.resize(MF.getNumBlockIDs());
     for (const MachineBasicBlock &MBB : MF) {
       auto &Instructions = BlockInstructions[MBB.getNumber()];
@@ -608,7 +865,7 @@ public:
     refreshBlockCosts();
     DynamicAPInt OriginalCost = scoreFunction();
     if (OriginalCost == 0)
-      return false;
+      return improveVALU();
 
     const auto &CLOpts = ST.getCLOpts();
     const SmallVector<unsigned, 0> OriginalBlockCosts = BlockCosts;
@@ -647,8 +904,13 @@ public:
            return BlockCosts[Number] > OriginalBlockCosts[Number];
          }))) {
       restoreOriginal();
-      return false;
+      BlockCosts = OriginalBlockCosts;
+      for (auto &Score : BlockVALUScores)
+        Score.reset();
+      return improveVALU();
     }
+    VGPRLimit = getVGPRLimit();
+    improveVALU();
     return true;
   }
 };
