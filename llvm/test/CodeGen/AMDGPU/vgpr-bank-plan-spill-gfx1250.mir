@@ -1,0 +1,181 @@
+# RUN: llc -mtriple=amdgpu12.50-amd-amdhsa -verify-machineinstrs -passes=greedy,virt-reg-rewriter %s -o - | FileCheck %s --check-prefixes=BASE,CHECK
+# RUN: llc -mtriple=amdgpu12.50-amd-amdhsa -verify-machineinstrs -passes=greedy,amdgpu-plan-vgpr-banks,virt-reg-rewriter %s -o %t.new.mir
+# RUN: FileCheck %s --check-prefixes=PLAN,CHECK < %t.new.mir
+# RUN: llc -mtriple=amdgpu12.50-amd-amdhsa -verify-machineinstrs -amdgpu-vgpr-bank-plan -start-before=greedy -stop-before=amdgpu-mark-last-scratch-load %s -o %t.legacy.mir
+# RUN: FileCheck %s --check-prefixes=PLAN,CHECK < %t.legacy.mir
+# RUN: llc -mtriple=amdgpu12.50-amd-amdhsa -verify-machineinstrs -run-pass=prolog-epilog,amdgpu-lower-vgpr-encoding %t.new.mir -o - | FileCheck %s --check-prefix=LOWER
+
+--- |
+  define amdgpu_kernel void @recolor_after_spill() #0 { ret void }
+  define amdgpu_kernel void @keep_live_through_spill() #0 { ret void }
+  define amdgpu_kernel void @recolor_in_spill_block() #0 { ret void }
+  define amdgpu_kernel void @recolor_after_high_reload() #0 { ret void }
+  attributes #0 = { "amdgpu-flat-work-group-size"="32,32" "amdgpu-waves-per-eu"="1,2" }
+...
+---
+name: recolor_after_spill
+tracksRegLiveness: true
+stack:
+  - { id: 0, type: spill-slot, size: 4, alignment: 4 }
+machineFunctionInfo:
+  isEntryFunction: true
+  hasSpilledVGPRs: true
+  stackPtrOffsetReg: '$sgpr32'
+  occupancy: 2
+body: |
+  bb.0:
+    successors: %bb.1
+    liveins: $vgpr32, $vgpr256, $vgpr260, $sgpr32
+
+    ; CHECK-LABEL: name: recolor_after_spill
+    ; CHECK: SI_SPILL_V32_SAVE $vgpr260, %stack.0, $sgpr32, 0
+    ; CHECK-NEXT: $vgpr39 = SI_SPILL_V32_RESTORE %stack.0, $sgpr32, 0
+    ; LOWER-LABEL: name: recolor_after_spill
+    ; LOWER: S_SET_VGPR_MSB 4,
+    ; LOWER-NEXT: SCRATCH_STORE_DWORD_ST $vgpr260, {{.*}}store (s32) into %stack.0
+    ; LOWER-NEXT: $vgpr39 = SCRATCH_LOAD_DWORD_ST {{.*}}load (s32) from %stack.0
+    ; LOWER: V_FMAMK_F32 $vgpr256, 1, $vgpr260
+    ; LOWER-NEXT: {{.*}}V_FMAMK_F32 killed $vgpr257, 1, $vgpr259
+    SI_SPILL_V32_SAVE $vgpr260, %stack.0, $sgpr32, 0, implicit $exec :: (store (s32) into %stack.0, addrspace 5)
+    $vgpr39 = SI_SPILL_V32_RESTORE %stack.0, $sgpr32, 0, implicit $exec :: (load (s32) from %stack.0, addrspace 5)
+    dead $vgpr38 = V_NOT_B32_e32 killed $vgpr39, implicit $exec
+    S_BRANCH %bb.1
+
+  bb.1:
+    liveins: $vgpr32, $vgpr256, $vgpr260
+
+    ; CHECK: dead $vgpr40 = V_FMAMK_F32 $vgpr256, 1, $vgpr260
+    ; BASE-NEXT: dead $vgpr41 = V_FMAMK_F32 killed $vgpr0, 1, $vgpr1
+    ; PLAN-NEXT: dead $vgpr41 = V_FMAMK_F32 killed $vgpr257, 1, $vgpr259
+    ; BASE-NEXT: dead $vgpr42 = V_FMAMK_F32 killed $vgpr1, 1, $vgpr260
+    ; PLAN-NEXT: dead $vgpr42 = V_FMAMK_F32 killed $vgpr259, 1, $vgpr260
+    %0:vgpr_32 = IMPLICIT_DEF
+    %1:vgpr_32 = IMPLICIT_DEF
+    dead $vgpr40 = V_FMAMK_F32 $vgpr256, 1, $vgpr260, implicit $exec, implicit $mode
+    dead $vgpr41 = V_FMAMK_F32 %0, 1, %1, implicit $exec, implicit $mode
+    dead $vgpr42 = V_FMAMK_F32 %1, 1, $vgpr260, implicit $exec, implicit $mode
+    dead $vgpr43 = V_NOT_B32_e32 $vgpr32, implicit $exec
+    S_ENDPGM 0
+...
+---
+name: keep_live_through_spill
+tracksRegLiveness: true
+stack:
+  - { id: 0, type: default, size: 8388600, alignment: 1 }
+  - { id: 1, type: spill-slot, size: 4, alignment: 4 }
+machineFunctionInfo:
+  isEntryFunction: true
+  hasSpilledVGPRs: true
+  stackPtrOffsetReg: '$sgpr32'
+  occupancy: 2
+body: |
+  bb.0:
+    successors: %bb.1
+    liveins: $vgpr32, $vgpr256, $vgpr260, $sgpr32
+
+    ; CHECK-LABEL: name: keep_live_through_spill
+    ; The existing objects' size and worst-case padding total 8388607 bytes.
+    ; PEI's emergency slots push the bound out of the signed 24-bit range.
+    ; The two ranges live through the spill block keep their Greedy assignments.
+    ; CHECK: SI_SPILL_V32_SAVE $vgpr260, %stack.1, $sgpr32, 0
+    ; CHECK-NEXT: $vgpr39 = SI_SPILL_V32_RESTORE %stack.1, $sgpr32, 0
+    ; CHECK: dead $vgpr41 = V_FMAMK_F32 killed $vgpr0, 1, $vgpr1
+    ; CHECK-NEXT: dead $vgpr42 = V_FMAMK_F32 killed $vgpr1, 1, $vgpr260
+    %0:vgpr_32 = IMPLICIT_DEF
+    %1:vgpr_32 = IMPLICIT_DEF
+    S_BRANCH %bb.1
+
+  bb.1:
+    successors: %bb.2
+    liveins: $vgpr32, $vgpr256, $vgpr260, $sgpr32
+
+    SI_SPILL_V32_SAVE $vgpr260, %stack.1, $sgpr32, 0, implicit $exec :: (store (s32) into %stack.1, addrspace 5)
+    $vgpr39 = SI_SPILL_V32_RESTORE %stack.1, $sgpr32, 0, implicit $exec :: (load (s32) from %stack.1, addrspace 5)
+    dead $vgpr38 = V_NOT_B32_e32 killed $vgpr39, implicit $exec
+    S_BRANCH %bb.2
+
+  bb.2:
+    liveins: $vgpr32, $vgpr256, $vgpr260
+
+    dead $vgpr40 = V_FMAMK_F32 $vgpr256, 1, $vgpr260, implicit $exec, implicit $mode
+    dead $vgpr41 = V_FMAMK_F32 %0, 1, %1, implicit $exec, implicit $mode
+    dead $vgpr42 = V_FMAMK_F32 %1, 1, $vgpr260, implicit $exec, implicit $mode
+    dead $vgpr43 = V_NOT_B32_e32 $vgpr32, implicit $exec
+    S_ENDPGM 0
+...
+---
+name: recolor_in_spill_block
+tracksRegLiveness: true
+stack:
+  - { id: 0, type: spill-slot, size: 8, alignment: 4 }
+machineFunctionInfo:
+  isEntryFunction: true
+  hasSpilledVGPRs: true
+  stackPtrOffsetReg: '$sgpr32'
+  occupancy: 2
+body: |
+  bb.0:
+    liveins: $vgpr32, $vgpr256, $vgpr260_vgpr261, $sgpr32
+
+    ; The store requires SRC1=1 and the FMAMKs use SRC0 and SRC2. The
+    ; group can reuse one MODE setting across the store.
+    ; CHECK-LABEL: name: recolor_in_spill_block
+    ; CHECK: dead $vgpr40 = V_FMAMK_F32 $vgpr256, 1, $vgpr260
+    ; BASE-NEXT: dead $vgpr41 = V_FMAMK_F32 killed $vgpr0, 1, $vgpr1
+    ; PLAN-NEXT: dead $vgpr41 = V_FMAMK_F32 killed $vgpr25{{[7-9]}}, 1, [[HIGH:[$]vgpr25[7-9]]]
+    ; CHECK-NEXT: SI_SPILL_V64_SAVE $vgpr260_vgpr261, %stack.0, $sgpr32, 0
+    ; BASE-NEXT: dead $vgpr42 = V_FMAMK_F32 killed $vgpr1, 1, $vgpr260
+    ; PLAN-NEXT: dead $vgpr42 = V_FMAMK_F32 killed [[HIGH]], 1, $vgpr260
+    ; CHECK-NEXT: $vgpr266_vgpr267 = SI_SPILL_V64_RESTORE %stack.0, $sgpr32, 0
+    ; LOWER-LABEL: name: recolor_in_spill_block
+    ; LOWER: S_SET_VGPR_MSB 21,
+    ; LOWER-NEXT: dead $vgpr40 = V_FMAMK_F32 $vgpr256, 1, $vgpr260
+    ; LOWER-NEXT: dead $vgpr41 = V_FMAMK_F32 killed $vgpr25{{[7-9]}}, 1, $vgpr25{{[7-9]}}
+    ; LOWER-NEXT: SCRATCH_STORE_DWORDX2_ST $vgpr260_vgpr261, {{.*}}store (s64) into %stack.0
+    ; LOWER-NEXT: dead $vgpr42 = V_FMAMK_F32 killed $vgpr25{{[7-9]}}, 1, $vgpr260
+    ; The high reload destination requires DST=1 before the load.
+    ; LOWER-NEXT: S_SET_VGPR_MSB 5440,
+    ; LOWER-NEXT: $vgpr266_vgpr267 = SCRATCH_LOAD_DWORDX2_ST {{.*}}load (s64) from %stack.0
+    %0:vgpr_32 = IMPLICIT_DEF
+    %1:vgpr_32 = IMPLICIT_DEF
+    dead $vgpr40 = V_FMAMK_F32 $vgpr256, 1, $vgpr260, implicit $exec, implicit $mode
+    dead $vgpr41 = V_FMAMK_F32 %0, 1, %1, implicit $exec, implicit $mode
+    SI_SPILL_V64_SAVE $vgpr260_vgpr261, %stack.0, $sgpr32, 0, implicit $exec :: (store (s64) into %stack.0, addrspace 5)
+    dead $vgpr42 = V_FMAMK_F32 %1, 1, $vgpr260, implicit $exec, implicit $mode
+    $vgpr266_vgpr267 = SI_SPILL_V64_RESTORE %stack.0, $sgpr32, 0, implicit $exec :: (load (s64) from %stack.0, addrspace 5)
+    dead $vgpr43 = V_NOT_B32_e32 killed $vgpr266, implicit $exec
+    S_ENDPGM 0
+...
+---
+name: recolor_after_high_reload
+tracksRegLiveness: true
+stack:
+  - { id: 0, type: spill-slot, size: 8, alignment: 4 }
+machineFunctionInfo:
+  isEntryFunction: true
+  hasSpilledVGPRs: true
+  stackPtrOffsetReg: '$sgpr32'
+  occupancy: 2
+body: |
+  bb.0:
+    liveins: $vgpr32_vgpr33, $sgpr32
+
+    ; The reload requires DST=1. Moving the V_NOT destination to v256
+    ; lets both instructions use the same setter.
+    ; CHECK-LABEL: name: recolor_after_high_reload
+    ; CHECK: SI_SPILL_V64_SAVE $vgpr32_vgpr33, %stack.0, $sgpr32, 0
+    ; CHECK-NEXT: $vgpr264_vgpr265 = SI_SPILL_V64_RESTORE %stack.0, $sgpr32, 0
+    ; BASE-NEXT: dead renamable $vgpr0 = V_NOT_B32_e32 killed $vgpr264
+    ; PLAN-NEXT: dead renamable $vgpr256 = V_NOT_B32_e32 killed $vgpr264
+    ; LOWER-LABEL: name: recolor_after_high_reload
+    ; LOWER-NOT: S_SET_VGPR_MSB
+    ; LOWER: SCRATCH_STORE_DWORDX2_ST $vgpr32_vgpr33, {{.*}}store (s64) into %stack.0
+    ; LOWER-NEXT: S_SET_VGPR_MSB 65,
+    ; LOWER-NEXT: $vgpr264_vgpr265 = SCRATCH_LOAD_DWORDX2_ST {{.*}}load (s64) from %stack.0
+    ; LOWER-NEXT: dead renamable $vgpr256 = V_NOT_B32_e32 killed $vgpr264
+    ; LOWER-NEXT: S_ENDPGM
+    SI_SPILL_V64_SAVE $vgpr32_vgpr33, %stack.0, $sgpr32, 0, implicit $exec :: (store (s64) into %stack.0, addrspace 5)
+    $vgpr264_vgpr265 = SI_SPILL_V64_RESTORE %stack.0, $sgpr32, 0, implicit $exec :: (load (s64) from %stack.0, addrspace 5)
+    dead %0:vgpr_32 = V_NOT_B32_e32 killed $vgpr264, implicit $exec
+    S_ENDPGM 0
+...

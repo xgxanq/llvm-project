@@ -1,0 +1,173 @@
+# RUN: llc -mtriple=amdgpu12.50-amd-amdhsa -verify-machineinstrs -passes=greedy,virt-reg-rewriter,amdgpu-lower-vgpr-encoding %s -o - | FileCheck %s --check-prefixes=BASE,CHECK
+# RUN: llc -mtriple=amdgpu12.50-amd-amdhsa -verify-machineinstrs -amdgpu-vgpr-bank-plan -start-before=greedy -stop-before=amdgpu-mark-last-scratch-load %s -o %t.mir
+# RUN: llc -mtriple=amdgpu12.50-amd-amdhsa -verify-machineinstrs -run-pass=amdgpu-lower-vgpr-encoding %t.mir -o - | FileCheck %s --check-prefixes=PLAN,CHECK
+# RUN: llc -mtriple=amdgpu12.50-amd-amdhsa -verify-machineinstrs -passes=greedy,amdgpu-plan-vgpr-banks,virt-reg-rewriter,amdgpu-lower-vgpr-encoding %s -o - | FileCheck %s --check-prefixes=PLAN,CHECK
+
+--- |
+  define amdgpu_kernel void @group_valu_operands() #0 { ret void }
+  define amdgpu_kernel void @group_setter_consumers() #0 { ret void }
+  define amdgpu_kernel void @blocked_group() #0 { ret void }
+  define amdgpu_kernel void @merge_fixed_unused_slot() #0 { ret void }
+  define amdgpu_kernel void @merge_following_mode() #0 { ret void }
+  attributes #0 = { "amdgpu-flat-work-group-size"="32,32" "amdgpu-waves-per-eu"="1,2" }
+...
+---
+name: group_valu_operands
+tracksRegLiveness: true
+machineFunctionInfo:
+  occupancy: 2
+body: |
+  bb.0:
+    liveins: $vgpr32, $vgpr256, $vgpr260
+
+    ; SRC0 and SRC2 of the second FMAMK both need to move to bank 1.
+    ; Neither single move reduces the total setter count.
+    ; CHECK-LABEL: name: group_valu_operands
+    ; CHECK: S_SET_VGPR_MSB 17,
+    ; CHECK-NEXT: dead $vgpr40 = V_FMAMK_F32 $vgpr256, 1, $vgpr260
+    ; BASE-NEXT: S_SET_VGPR_MSB
+    ; BASE-NEXT: dead $vgpr41 = V_FMAMK_F32 killed $vgpr0, 1, $vgpr1
+    ; BASE-NEXT: S_SET_VGPR_MSB
+    ; BASE-NEXT: dead $vgpr42 = V_FMAMK_F32 killed $vgpr1, 1, $vgpr260
+    ; PLAN-NEXT: dead $vgpr41 = V_FMAMK_F32 killed $vgpr257, 1, $vgpr259
+    ; PLAN-NEXT: dead $vgpr42 = V_FMAMK_F32 killed $vgpr259, 1, $vgpr260
+    ; PLAN-NEXT: S_SET_VGPR_MSB
+    ; CHECK-NEXT: dead $vgpr43 = V_NOT_B32_e32 $vgpr32
+    ; CHECK-NEXT: S_ENDPGM
+    %0:vgpr_32 = IMPLICIT_DEF
+    %1:vgpr_32 = IMPLICIT_DEF
+    dead $vgpr40 = V_FMAMK_F32 $vgpr256, 1, $vgpr260, implicit $exec, implicit $mode
+    dead $vgpr41 = V_FMAMK_F32 %0, 1, %1, implicit $exec, implicit $mode
+    dead $vgpr42 = V_FMAMK_F32 %1, 1, $vgpr260, implicit $exec, implicit $mode
+    dead $vgpr43 = V_NOT_B32_e32 $vgpr32, implicit $exec
+    S_ENDPGM 0
+...
+---
+name: group_setter_consumers
+tracksRegLiveness: true
+machineFunctionInfo:
+  occupancy: 2
+body: |
+  bb.0:
+    liveins: $vgpr32, $vgpr256, $vgpr260
+
+    ; The setter before the second FMAMK also serves SRC2 of the third
+    ; FMAMK. Include both intervals when trying to remove it.
+    ; CHECK-LABEL: name: group_setter_consumers
+    ; BASE: S_SET_VGPR_MSB 1,
+    ; PLAN: S_SET_VGPR_MSB 17,
+    ; CHECK-NEXT: dead $vgpr40 = V_NOT_B32_e32 $vgpr256
+    ; BASE-NEXT: S_SET_VGPR_MSB
+    ; BASE-NEXT: dead $vgpr41 = V_FMAMK_F32 $vgpr1, 1, $vgpr260
+    ; BASE-NEXT: S_SET_VGPR_MSB
+    ; BASE-NEXT: dead $vgpr42 = V_FMAMK_F32 $vgpr1, 1, killed $vgpr0
+    ; BASE-NEXT: dead $vgpr43 = V_FMAMK_F32 killed $vgpr1, 1, $vgpr1
+    ; PLAN-NEXT: dead $vgpr41 = V_FMAMK_F32 [[REUSED:\$vgpr25[7-9]]], 1, $vgpr260
+    ; PLAN-NEXT: dead $vgpr42 = V_FMAMK_F32 [[REUSED]], 1, killed $vgpr25{{[7-9]}}
+    ; PLAN-NEXT: dead $vgpr43 = V_FMAMK_F32 killed [[REUSED]], 1, [[REUSED]]
+    ; PLAN-NEXT: S_SET_VGPR_MSB
+    ; CHECK-NEXT: dead $vgpr44 = V_NOT_B32_e32 $vgpr32
+    ; CHECK-NEXT: S_ENDPGM
+    %0:vgpr_32 = IMPLICIT_DEF
+    %1:vgpr_32 = IMPLICIT_DEF
+    dead $vgpr40 = V_NOT_B32_e32 $vgpr256, implicit $exec
+    dead $vgpr41 = V_FMAMK_F32 %1, 1, $vgpr260, implicit $exec, implicit $mode
+    dead $vgpr42 = V_FMAMK_F32 %1, 1, %0, implicit $exec, implicit $mode
+    dead $vgpr43 = V_FMAMK_F32 %1, 1, %1, implicit $exec, implicit $mode
+    dead $vgpr44 = V_NOT_B32_e32 $vgpr32, implicit $exec
+    S_ENDPGM 0
+...
+---
+name: blocked_group
+tracksRegLiveness: true
+machineFunctionInfo:
+  occupancy: 2
+body: |
+  bb.0:
+    liveins: $vgpr32, $vgpr256, $vgpr257, $vgpr258, $vgpr260
+
+    ; Only v259 can hold either interval in bank 1. Their ranges overlap,
+    ; so the trial must restore both original assignments.
+    ; CHECK-LABEL: name: blocked_group
+    ; CHECK: renamable $vgpr0 = IMPLICIT_DEF
+    ; CHECK-NEXT: renamable $vgpr1 = IMPLICIT_DEF
+    ; CHECK-COUNT-3: S_SET_VGPR_MSB
+    ; CHECK-NOT: S_SET_VGPR_MSB
+    ; CHECK: S_ENDPGM
+    %0:vgpr_32 = IMPLICIT_DEF
+    %1:vgpr_32 = IMPLICIT_DEF
+    dead $vgpr40 = V_FMAMK_F32 $vgpr256, 1, $vgpr260, implicit $exec, implicit $mode
+    dead $vgpr41 = V_FMAMK_F32 %0, 1, %1, implicit $exec, implicit $mode
+    dead $vgpr42 = V_FMAMK_F32 %1, 1, $vgpr260, implicit $exec, implicit $mode
+    dead $vgpr43 = V_NOT_B32_e32 $vgpr32, implicit $exec
+    S_ENDPGM 0, implicit $vgpr257, implicit $vgpr258, implicit $vgpr260
+...
+---
+name: merge_fixed_unused_slot
+tracksRegLiveness: true
+machineFunctionInfo:
+  occupancy: 2
+body: |
+  bb.0:
+    liveins: $vgpr32, $vgpr256, $vgpr260
+
+    ; The first FMAMK leaves SRC1 unconstrained. The shift uses fixed v260
+    ; through SRC1, so changing the two virtuals can merge the shift's demand
+    ; into the first setter without moving v260.
+    ; CHECK-LABEL: name: merge_fixed_unused_slot
+    ; BASE: S_SET_VGPR_MSB 17,
+    ; PLAN: S_SET_VGPR_MSB 21,
+    ; CHECK-NEXT: dead $vgpr40 = V_FMAMK_F32 $vgpr256, 1, $vgpr260
+    ; BASE-NEXT: S_SET_VGPR_MSB
+    ; BASE-NEXT: dead $vgpr41 = V_FMAMK_F32 killed $vgpr0, 1, $vgpr1
+    ; PLAN-NEXT: dead $vgpr41 = V_FMAMK_F32 killed $vgpr25{{[7-9]}}, 1, [[REUSED:\$vgpr25[7-9]]]
+    ; CHECK-NEXT: dead $vgpr44 = V_LSHLREV_B32_e64 1, $vgpr260
+    ; BASE-NEXT: S_SET_VGPR_MSB
+    ; BASE-NEXT: dead $vgpr42 = V_FMAMK_F32 killed $vgpr1, 1, $vgpr260
+    ; PLAN-NEXT: dead $vgpr42 = V_FMAMK_F32 killed [[REUSED]], 1, $vgpr260
+    ; PLAN-NEXT: S_SET_VGPR_MSB
+    ; CHECK-NEXT: dead $vgpr43 = V_NOT_B32_e32 $vgpr32
+    ; CHECK-NEXT: S_ENDPGM
+    %0:vgpr_32 = IMPLICIT_DEF
+    %1:vgpr_32 = IMPLICIT_DEF
+    dead $vgpr40 = V_FMAMK_F32 $vgpr256, 1, $vgpr260, implicit $exec, implicit $mode
+    dead $vgpr41 = V_FMAMK_F32 %0, 1, %1, implicit $exec, implicit $mode
+    dead $vgpr44 = V_LSHLREV_B32_e64 1, $vgpr260, implicit $exec
+    dead $vgpr42 = V_FMAMK_F32 %1, 1, $vgpr260, implicit $exec, implicit $mode
+    dead $vgpr43 = V_NOT_B32_e32 $vgpr32, implicit $exec
+    S_ENDPGM 0
+...
+---
+name: merge_following_mode
+tracksRegLiveness: true
+machineFunctionInfo:
+  occupancy: 2
+body: |
+  bb.0:
+    liveins: $vgpr32, $vgpr256, $vgpr516
+
+    ; Each virtual needs the same high bits in SRC0 and SRC2. This conflicts
+    ; with the preceding (1, 2), but matches the following fixed (2, 2).
+    ; CHECK-LABEL: name: merge_following_mode
+    ; CHECK: S_SET_VGPR_MSB 33,
+    ; CHECK-NEXT: dead $vgpr40 = V_FMAMK_F32 $vgpr256, 1, $vgpr516
+    ; BASE-COUNT-4: S_SET_VGPR_MSB
+    ; PLAN-NEXT: S_SET_VGPR_MSB 8482,
+    ; PLAN-NEXT: dead $vgpr41 = V_FMAMK_F32 [[LEFT:\$vgpr51[2-5]]], 1, [[LEFT]]
+    ; PLAN-NEXT: dead $vgpr42 = V_FMAMK_F32 [[RIGHT:\$vgpr51[2-5]]], 1, [[RIGHT]]
+    ; PLAN-NEXT: dead $vgpr43 = V_FMAMK_F32 $vgpr516, 1, $vgpr516
+    ; PLAN-NEXT: dead $vgpr44 = V_FMAMK_F32 [[RIGHT]], 1, $vgpr516
+    ; PLAN-COUNT-2: S_SET_VGPR_MSB
+    ; CHECK-NOT: S_SET_VGPR_MSB
+    ; CHECK: S_ENDPGM
+    %0:vgpr_32 = IMPLICIT_DEF
+    %1:vgpr_32 = IMPLICIT_DEF
+    dead $vgpr40 = V_FMAMK_F32 $vgpr256, 1, $vgpr516, implicit $exec, implicit $mode
+    dead $vgpr41 = V_FMAMK_F32 %0, 1, %0, implicit $exec, implicit $mode
+    dead $vgpr42 = V_FMAMK_F32 %1, 1, %1, implicit $exec, implicit $mode
+    dead $vgpr43 = V_FMAMK_F32 $vgpr516, 1, $vgpr516, implicit $exec, implicit $mode
+    dead $vgpr44 = V_FMAMK_F32 %1, 1, $vgpr516, implicit $exec, implicit $mode
+    dead $vgpr45 = V_FMAMK_F32 $vgpr32, 1, %0, implicit $exec, implicit $mode
+    dead $vgpr46 = V_FMAMK_F32 %1, 1, $vgpr32, implicit $exec, implicit $mode
+    S_ENDPGM 0
+...
