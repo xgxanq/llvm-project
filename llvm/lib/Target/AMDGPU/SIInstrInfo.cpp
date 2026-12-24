@@ -421,6 +421,10 @@ unsigned SIInstrInfo::getRegPressureBudget(const MachineFunction &MF,
   return Budget >= MaxVGPRs ? ~0u : Budget;
 }
 
+std::optional<unsigned> SIInstrInfo::getMachineSinkBoundaryPressureSet() const {
+  return AMDGPU::RegisterPressureSets::SReg_32;
+}
+
 bool SIInstrInfo::areLoadsFromSameBasePtr(SDNode *Load0, SDNode *Load1,
                                           int64_t &Offset0,
                                           int64_t &Offset1) const {

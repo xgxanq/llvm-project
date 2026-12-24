@@ -37,6 +37,7 @@
 #include "llvm/CodeGen/MachineDominators.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
+#include "llvm/CodeGen/MachineIDFSSAUpdater.h"
 #include "llvm/CodeGen/MachineInstr.h"
 #include "llvm/CodeGen/MachineLoopInfo.h"
 #include "llvm/CodeGen/MachineOperand.h"
@@ -62,6 +63,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include <cassert>
 #include <cstdint>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -246,6 +248,11 @@ private:
 
   bool registerPressureExceedsLimit(const MachineBasicBlock &MBB);
 
+  void computeRegisterLiveBlocks(
+      Register Reg, SmallPtrSetImpl<MachineBasicBlock *> &LiveIn,
+      SmallPtrSetImpl<MachineBasicBlock *> &LiveOut, bool OnlyRegisterReads,
+      const MachineInstr *Moved = nullptr,
+      MachineBasicBlock *Destination = nullptr) const;
   void computeBlockMaxPressure(MachineFunction &MF);
   bool sinkRaisesCriticalPressure(MachineInstr &MI, MachineBasicBlock *MBB,
                                   MachineBasicBlock *SuccToSinkTo);
@@ -258,6 +265,33 @@ private:
   DenseMap<const MachineBasicBlock *, std::vector<unsigned>> BlockMaxPressure;
   /// For each pressure set, the budget of the function's peak pressure.
   std::vector<unsigned> PressureBudget;
+
+  enum LiveBoundary : unsigned { LiveInFlag = 1, LiveOutFlag = 2 };
+  using LiveBlocks = SmallDenseMap<const MachineBasicBlock *, unsigned, 4>;
+  struct BoundaryPressure {
+    int LiveIn = 0;
+    int LiveOut = 0;
+  };
+  using BoundaryPressures =
+      DenseMap<const MachineBasicBlock *, BoundaryPressure>;
+
+  std::optional<unsigned> BoundaryPressureSet;
+  unsigned BoundaryPressureLimit = 0;
+  DenseMap<Register, LiveBlocks> BoundaryLiveness;
+  BoundaryPressures BlockBoundaryPressure;
+
+  int getBoundaryPressureWeight(Register Reg) const;
+  LiveBlocks
+  computeBoundaryLiveness(Register Reg, const MachineInstr *Moved = nullptr,
+                          MachineBasicBlock *Destination = nullptr) const;
+  void addBoundaryPressureDelta(Register Reg, int Weight,
+                                const LiveBlocks &After,
+                                BoundaryPressures &Delta) const;
+  void setBoundaryLiveness(Register Reg, LiveBlocks Live);
+  void refreshBoundaryPressure(Register Reg, int Weight);
+  void recomputeBoundaryPressure();
+  bool updateBoundaryPressureForSink(const MachineInstr &MI,
+                                     MachineBasicBlock &Destination);
 };
 
 class MachineSinkingLegacy : public MachineFunctionPass {
@@ -368,6 +402,11 @@ bool MachineSinking::PerformTrivialForwardCoalescing(MachineInstr &MI,
   LLVM_DEBUG(dbgs() << "*** to: " << MI);
   MRI->replaceRegWith(DstReg, SrcReg);
   MI.eraseFromParent();
+
+  if (int Weight = getBoundaryPressureWeight(SrcReg)) {
+    refreshBoundaryPressure(DstReg, Weight);
+    refreshBoundaryPressure(SrcReg, Weight);
+  }
 
   ++NumCoalesces;
   return true;
@@ -795,6 +834,16 @@ bool MachineSinking::run(MachineFunction &MF) {
   bool EverMadeChange = false;
 
   computeBlockMaxPressure(MF);
+  if (MRI->isSSA())
+    BoundaryPressureSet = TII->getMachineSinkBoundaryPressureSet();
+  if (BoundaryPressureSet) {
+    BoundaryPressureLimit =
+        TRI->getRegPressureSetLimit(MF, *BoundaryPressureSet);
+    recomputeBoundaryPressure();
+    LLVM_DEBUG(dbgs() << "MachineSink boundary pressure limit for "
+                      << TRI->getRegPressureSetName(*BoundaryPressureSet)
+                      << ": " << BoundaryPressureLimit << '\n');
+  }
 
   while (true) {
     bool MadeChange = false;
@@ -809,6 +858,7 @@ bool MachineSinking::run(MachineFunction &MF) {
     // If we have anything we marked as toSplit, split it now.
     MachineDomTreeUpdater MDTU(DT, PDT,
                                MachineDomTreeUpdater::UpdateStrategy::Lazy);
+    bool SplitEdge = false;
     for (const auto &Pair : ToSplit) {
       auto NewSucc = Pair.first->SplitCriticalEdge(
           Pair.second, {/*LIS=*/nullptr, /*SI=*/nullptr, MLI}, &MDTU);
@@ -821,11 +871,14 @@ bool MachineSinking::run(MachineFunction &MF) {
           MBFI->onEdgeSplit(*Pair.first, *NewSucc, *MBPI);
 
         MadeChange = true;
+        SplitEdge = true;
         ++NumSplit;
         CI->splitCriticalEdge(Pair.first, Pair.second, NewSucc);
       } else
         LLVM_DEBUG(dbgs() << " *** Not legal to break critical edge\n");
     }
+    if (SplitEdge && BoundaryPressureSet)
+      recomputeBoundaryPressure();
     // If this iteration over the code changed anything, keep iterating.
     if (!MadeChange)
       break;
@@ -936,6 +989,8 @@ bool MachineSinking::ProcessBlock(MachineBasicBlock &MBB) {
     }
 
     if (EnableSinkAndFold && PerformSinkAndFold(MI, &MBB)) {
+      if (BoundaryPressureSet)
+        recomputeBoundaryPressure();
       MadeChange = true;
       continue;
     }
@@ -1211,6 +1266,31 @@ bool MachineSinking::registerPressureExceedsLimit(
   return false;
 }
 
+/// Collect a register's block-boundary liveness, optionally with one
+/// instruction's definition and uses at a proposed destination.
+void MachineSinking::computeRegisterLiveBlocks(
+    Register Reg, SmallPtrSetImpl<MachineBasicBlock *> &LiveIn,
+    SmallPtrSetImpl<MachineBasicBlock *> &LiveOut, bool OnlyRegisterReads,
+    const MachineInstr *Moved, MachineBasicBlock *Destination) const {
+  SmallPtrSet<MachineBasicBlock *, 4> DefBlocks, UsingBlocks;
+  for (MachineInstr &Def : MRI->def_instructions(Reg))
+    DefBlocks.insert(&Def == Moved ? Destination : Def.getParent());
+  for (MachineOperand &MO : MRI->use_nodbg_operands(Reg)) {
+    if (OnlyRegisterReads && !MO.readsReg())
+      continue;
+    MachineInstr *Use = MO.getParent();
+    MachineBasicBlock *UseBlock = Use == Moved ? Destination : Use->getParent();
+    if (Use->isPHI()) {
+      // The use is at the end of the incoming block.
+      UseBlock = Use->getOperand(Use->getOperandNo(&MO) + 1).getMBB();
+      LiveOut.insert(UseBlock);
+    }
+    if (!DefBlocks.contains(UseBlock))
+      UsingBlocks.insert(UseBlock);
+  }
+  computeMachineLiveInBlocks(UsingBlocks, DefBlocks, LiveIn, &LiveOut);
+}
+
 /// Compute the peak register pressure of every block from SSA liveness, for
 /// sinkRaisesCriticalPressure(). getBBRegisterPressure() cannot be used for
 /// this: before register allocation it does not see the values that are live
@@ -1225,49 +1305,21 @@ void MachineSinking::computeBlockMaxPressure(MachineFunction &MF) {
   if (!AnyBudget)
     return;
 
-  // The virtual registers live into and out of each block.
   unsigned N = MRI->getNumVirtRegs();
-  DenseMap<const MachineBasicBlock *, BitVector> LiveIn, LiveOut;
-  for (MachineBasicBlock &MBB : MF) {
-    LiveIn[&MBB].resize(N);
+  DenseMap<const MachineBasicBlock *, BitVector> LiveOut;
+  for (MachineBasicBlock &MBB : MF)
     LiveOut[&MBB].resize(N);
-  }
-  SmallVector<MachineBasicBlock *, 16> Worklist;
-  SmallPtrSet<const MachineBasicBlock *, 4> DefBlocks;
+  SmallPtrSet<MachineBasicBlock *, 8> LiveInBlocks, LiveOutBlocks;
   for (unsigned I = 0; I < N; ++I) {
     Register Reg = Register::index2VirtReg(I);
     if (MRI->reg_nodbg_empty(Reg))
       continue;
-    DefBlocks.clear();
-    for (MachineInstr &Def : MRI->def_instructions(Reg))
-      DefBlocks.insert(Def.getParent());
-    Worklist.clear();
-    for (MachineOperand &MO : MRI->use_nodbg_operands(Reg)) {
-      MachineInstr *UseMI = MO.getParent();
-      if (UseMI->isPHI()) {
-        // A PHI uses the register at the end of the incoming block.
-        MachineBasicBlock *Pred =
-            UseMI->getOperand(UseMI->getOperandNo(&MO) + 1).getMBB();
-        LiveOut[Pred].set(I);
-        if (!DefBlocks.count(Pred))
-          Worklist.push_back(Pred);
-        continue;
-      }
-      if (!DefBlocks.count(UseMI->getParent()))
-        Worklist.push_back(UseMI->getParent());
-    }
-    while (!Worklist.empty()) {
-      MachineBasicBlock *B = Worklist.pop_back_val();
-      BitVector &In = LiveIn[B];
-      if (In.test(I))
-        continue;
-      In.set(I);
-      for (MachineBasicBlock *P : B->predecessors()) {
-        LiveOut[P].set(I);
-        if (!DefBlocks.count(P) && !LiveIn[P].test(I))
-          Worklist.push_back(P);
-      }
-    }
+    LiveInBlocks.clear();
+    LiveOutBlocks.clear();
+    computeRegisterLiveBlocks(Reg, LiveInBlocks, LiveOutBlocks,
+                              /*OnlyRegisterReads=*/false);
+    for (MachineBasicBlock *MBB : LiveOutBlocks)
+      LiveOut[MBB].set(I);
   }
 
   // The peak of each block, walking it bottom-up from its live-out set.
@@ -1405,6 +1457,131 @@ bool MachineSinking::sinkRaisesCriticalPressure(
     }
   }
   return false;
+}
+
+int MachineSinking::getBoundaryPressureWeight(Register Reg) const {
+  if (!BoundaryPressureSet || !Reg.isVirtual())
+    return 0;
+  const TargetRegisterClass *RC = MRI->getRegClass(Reg);
+  for (const int *PS = TRI->getRegClassPressureSets(RC); *PS != -1; ++PS)
+    if (static_cast<unsigned>(*PS) == *BoundaryPressureSet)
+      return TRI->getRegClassWeight(RC).RegWeight;
+  return 0;
+}
+
+MachineSinking::LiveBlocks
+MachineSinking::computeBoundaryLiveness(Register Reg, const MachineInstr *Moved,
+                                        MachineBasicBlock *Destination) const {
+  if (MRI->def_empty(Reg))
+    return {};
+  SmallPtrSet<MachineBasicBlock *, 8> LiveIn, LiveOut;
+  computeRegisterLiveBlocks(Reg, LiveIn, LiveOut, /*OnlyRegisterReads=*/true,
+                            Moved, Destination);
+  LiveBlocks Live;
+  for (MachineBasicBlock *MBB : LiveIn)
+    Live[MBB] |= LiveInFlag;
+  for (MachineBasicBlock *MBB : LiveOut)
+    Live[MBB] |= LiveOutFlag;
+  return Live;
+}
+
+void MachineSinking::addBoundaryPressureDelta(Register Reg, int Weight,
+                                              const LiveBlocks &After,
+                                              BoundaryPressures &Delta) const {
+  auto Accumulate = [&](const MachineBasicBlock *MBB, unsigned Flags,
+                        int Change) {
+    if (!Flags)
+      return;
+    BoundaryPressure &Pressure = Delta[MBB];
+    if (Flags & LiveInFlag)
+      Pressure.LiveIn += Change;
+    if (Flags & LiveOutFlag)
+      Pressure.LiveOut += Change;
+  };
+  auto Before = BoundaryLiveness.find(Reg);
+  if (Before != BoundaryLiveness.end())
+    for (const auto &[MBB, Flags] : Before->second)
+      Accumulate(MBB, Flags & ~After.lookup(MBB), -Weight);
+  for (const auto &[MBB, Flags] : After) {
+    unsigned OldFlags =
+        Before == BoundaryLiveness.end() ? 0 : Before->second.lookup(MBB);
+    Accumulate(MBB, Flags & ~OldFlags, Weight);
+  }
+}
+
+void MachineSinking::setBoundaryLiveness(Register Reg, LiveBlocks Live) {
+  if (Live.empty())
+    BoundaryLiveness.erase(Reg);
+  else
+    BoundaryLiveness[Reg] = std::move(Live);
+}
+
+void MachineSinking::refreshBoundaryPressure(Register Reg, int Weight) {
+  LiveBlocks Live = computeBoundaryLiveness(Reg);
+  addBoundaryPressureDelta(Reg, Weight, Live, BlockBoundaryPressure);
+  setBoundaryLiveness(Reg, std::move(Live));
+}
+
+void MachineSinking::recomputeBoundaryPressure() {
+  BoundaryLiveness.clear();
+  BlockBoundaryPressure.clear();
+  for (unsigned I = 0, E = MRI->getNumVirtRegs(); I != E; ++I) {
+    Register Reg = Register::index2VirtReg(I);
+    if (MRI->reg_nodbg_empty(Reg))
+      continue;
+    if (int Weight = getBoundaryPressureWeight(Reg))
+      refreshBoundaryPressure(Reg, Weight);
+  }
+}
+
+/// Check the actual insertion block after any critical-edge splits. Charge
+/// each boundary independently, including boundaries of intermediate blocks.
+/// Commit the checked liveness immediately before the instruction is moved.
+bool MachineSinking::updateBoundaryPressureForSink(
+    const MachineInstr &MI, MachineBasicBlock &Destination) {
+  if (!BoundaryPressureSet)
+    return true;
+
+  SmallSet<Register, 4> Seen;
+  SmallVector<std::pair<Register, LiveBlocks>, 4> Registers;
+  BoundaryPressures Delta;
+  for (const MachineOperand &MO : MI.operands()) {
+    if (!MO.isReg() || (!MO.isDef() && !MO.readsReg()))
+      continue;
+    Register Reg = MO.getReg();
+    int Weight = getBoundaryPressureWeight(Reg);
+    if (!Weight || !Seen.insert(Reg).second)
+      continue;
+    LiveBlocks Live = computeBoundaryLiveness(Reg, &MI, &Destination);
+    addBoundaryPressureDelta(Reg, Weight, Live, Delta);
+    Registers.emplace_back(Reg, std::move(Live));
+  }
+  auto ExceedsLimit = [&](int Pressure, int Change) {
+    return Change > 0 &&
+           static_cast<unsigned>(Pressure + Change) > BoundaryPressureLimit;
+  };
+  for (const auto &[MBB, Change] : Delta) {
+    BoundaryPressure Pressure = BlockBoundaryPressure.lookup(MBB);
+    if (!ExceedsLimit(Pressure.LiveIn, Change.LiveIn) &&
+        !ExceedsLimit(Pressure.LiveOut, Change.LiveOut))
+      continue;
+    LLVM_DEBUG(
+        dbgs() << "Not sinking, would raise boundary pressure set "
+               << TRI->getRegPressureSetName(*BoundaryPressureSet) << " in "
+               << printMBBReference(*MBB) << " from " << Pressure.LiveIn << '/'
+               << Pressure.LiveOut << " to " << Pressure.LiveIn + Change.LiveIn
+               << '/' << Pressure.LiveOut + Change.LiveOut
+               << ", above its limit " << BoundaryPressureLimit << ": " << MI);
+    return false;
+  }
+  for (const auto &[MBB, Change] : Delta) {
+    BoundaryPressure &Pressure = BlockBoundaryPressure[MBB];
+    Pressure.LiveIn += Change.LiveIn;
+    Pressure.LiveOut += Change.LiveOut;
+  }
+  for (auto &[Reg, Live] : Registers)
+    setBoundaryLiveness(Reg, std::move(Live));
+  return true;
 }
 
 /// isProfitableToSinkTo - Return true if it is profitable to sink MI.
@@ -2099,6 +2276,9 @@ bool MachineSinking::SinkInstruction(MachineInstr &MI, bool &SawStore,
     LLVM_DEBUG(dbgs() << " *** Not sinking: prologue interference\n");
     return false;
   }
+
+  if (!updateBoundaryPressureForSink(MI, *SuccToSinkTo))
+    return false;
 
   // Collect debug users of any vreg that this inst defines.
   SmallVector<MIRegs, 4> DbgUsersToSink;

@@ -309,6 +309,8 @@ public:
   unsigned getRegPressureBudget(const MachineFunction &MF, unsigned PSet,
                                 unsigned Pressure) const override;
 
+  std::optional<unsigned> getMachineSinkBoundaryPressureSet() const override;
+
   bool areLoadsFromSameBasePtr(SDNode *Load0, SDNode *Load1, int64_t &Offset0,
                                int64_t &Offset1) const override;
 

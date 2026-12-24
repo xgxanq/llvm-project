@@ -237,6 +237,12 @@ public:
     return ~0u;
   }
 
+  /// Return the pressure set whose live-in and live-out pressure MachineSink
+  /// should keep within the target's register pressure limit.
+  virtual std::optional<unsigned> getMachineSinkBoundaryPressureSet() const {
+    return std::nullopt;
+  }
+
 protected:
   /// For instructions with opcodes for which the M_REMATERIALIZABLE flag is
   /// set, this hook lets the target specify whether the instruction is actually

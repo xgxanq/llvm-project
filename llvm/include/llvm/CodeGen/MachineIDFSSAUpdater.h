@@ -14,6 +14,7 @@
 #define LLVM_CODEGEN_MACHINEIDFSSAUPDATER_H
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/Register.h"
@@ -24,6 +25,15 @@ class MachineDominatorTree;
 class MachineInstrBuilder;
 class MachineBasicBlock;
 class TargetInstrInfo;
+
+/// Find the blocks where a value is live in by walking backwards from
+/// \p UsingBlocks. Definitions in \p DefBlocks stop the walk at block entry.
+/// When requested, also record predecessors where the value is live out.
+LLVM_ABI void computeMachineLiveInBlocks(
+    const SmallPtrSetImpl<MachineBasicBlock *> &UsingBlocks,
+    const SmallPtrSetImpl<MachineBasicBlock *> &DefBlocks,
+    SmallPtrSetImpl<MachineBasicBlock *> &LiveInBlocks,
+    SmallPtrSetImpl<MachineBasicBlock *> *LiveOutBlocks = nullptr);
 
 class MachineIDFSSAUpdater {
   struct BBValueInfo {

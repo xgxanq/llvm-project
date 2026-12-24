@@ -49,12 +49,11 @@ using MachineReverseIDFCalculator = MachineIDFCalculator<true>;
 
 using namespace llvm;
 
-/// Given sets of UsingBlocks and DefBlocks, compute the set of LiveInBlocks.
-/// This is basically a subgraph limited by DefBlocks and UsingBlocks.
-static void
-computeLiveInBlocks(const SmallPtrSetImpl<MachineBasicBlock *> &UsingBlocks,
-                    const SmallPtrSetImpl<MachineBasicBlock *> &DefBlocks,
-                    SmallPtrSetImpl<MachineBasicBlock *> &LiveInBlocks) {
+void llvm::computeMachineLiveInBlocks(
+    const SmallPtrSetImpl<MachineBasicBlock *> &UsingBlocks,
+    const SmallPtrSetImpl<MachineBasicBlock *> &DefBlocks,
+    SmallPtrSetImpl<MachineBasicBlock *> &LiveInBlocks,
+    SmallPtrSetImpl<MachineBasicBlock *> *LiveOutBlocks) {
   // To determine liveness, we must iterate through the predecessors of blocks
   // where the def is live.  Blocks are added to the worklist if we need to
   // check their predecessors.  Start with all the using blocks.
@@ -75,6 +74,8 @@ computeLiveInBlocks(const SmallPtrSetImpl<MachineBasicBlock *> &UsingBlocks,
     // live into it to.  Add the preds to the worklist unless they are a
     // defining block.
     for (MachineBasicBlock *P : BB->predecessors()) {
+      if (LiveOutBlocks)
+        LiveOutBlocks->insert(P);
       // The value is not live into a predecessor if it defines the value.
       if (DefBlocks.count(P))
         continue;
@@ -153,7 +154,7 @@ void MachineIDFSSAUpdater::calculate() {
                                                   UseBlocks.end());
   SmallVector<MachineBasicBlock *, 4> IDFBlocks;
   SmallPtrSet<MachineBasicBlock *, 4> LiveInBlocks;
-  computeLiveInBlocks(UsingBlocks, DefBlocks, LiveInBlocks);
+  computeMachineLiveInBlocks(UsingBlocks, DefBlocks, LiveInBlocks);
   IDF.setLiveInBlocks(LiveInBlocks);
   IDF.calculate(IDFBlocks);
 
