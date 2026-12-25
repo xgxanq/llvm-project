@@ -1,0 +1,78 @@
+# REQUIRES: asserts
+# RUN: llc -mtriple=amdgpu9.50-amd-amdhsa -mcpu=gfx950 -run-pass=machine-scheduler \
+# RUN:   -verify-machineinstrs -filetype=null \
+# RUN:   -debug-only=machine-scheduler %s -o /dev/null 2>&1 | FileCheck %s
+
+# Both orders are estimated to exceed the 96-register placement budget.
+# Reverting would not restore an order estimated to fit, so the stage uses
+# its normal profitability check.
+
+# CHECK-LABEL: Starting scheduling stage: Unclustered High Register Pressure Reschedule
+# CHECK: Pressure after scheduling: VGPRs: 94
+# CHECK: Profit:
+# CHECK-NOT: Reverting scheduling for region 1
+# CHECK: Ending scheduling stage: Unclustered High Register Pressure Reschedule
+
+--- |
+  define amdgpu_kernel void @tuple_placement() #0 { ret void }
+
+  attributes #0 = { "amdgpu-agpr-alloc"="0" "amdgpu-flat-work-group-size"="1,256" "amdgpu-lds-size"="16384" }
+...
+---
+name: tuple_placement
+tracksRegLiveness: true
+machineFunctionInfo:
+  ldsSize: 16384
+  isEntryFunction: true
+  occupancy: 8
+body: |
+  bb.0:
+    successors: %bb.2(0x40000000), %bb.1(0x40000000)
+
+    undef %0.sub0_sub1:sgpr_128 = IMPLICIT_DEF
+    %1:sreg_32 = IMPLICIT_DEF
+    %2:vgpr_32 = IMPLICIT_DEF
+    undef %3.sub0_sub1_sub2_sub3:av_256_align2 = IMPLICIT_DEF
+    %4:vreg_128_align2 = IMPLICIT_DEF
+    undef %5.sub4_sub5_sub6_sub7:av_256_align2 = IMPLICIT_DEF
+    S_CMP_LT_I32 %1, %1, implicit-def $scc
+    S_CBRANCH_SCC1 %bb.2, implicit $scc
+    S_BRANCH %bb.1
+
+  bb.1:
+    S_ENDPGM 0
+
+  bb.2:
+    successors: %bb.1(0x80000000)
+
+    %6:av_128_align2 = BUFFER_LOAD_DWORDX4_OFFEN %2, %0, 0, 0, 0, 0, implicit $exec :: (dereferenceable load (s128), align 1, addrspace 8)
+    DS_WRITE_B128_gfx9 %2, %6, 4096, 0, implicit $exec :: (store (s128), addrspace 3)
+    undef %7.sub0_sub1_sub2_sub3:av_256_align2 = DS_READ_B128_gfx9 %2, 512, 0, implicit $exec :: (load (s128), addrspace 3)
+    undef %8.sub0_sub1_sub2_sub3:av_256_align2 = DS_READ_B128_gfx9 %2, 0, 0, implicit $exec :: (load (s128), addrspace 3)
+    %8.sub4_sub5_sub6_sub7:av_256_align2 = DS_READ_B128_gfx9 %2, 256, 0, implicit $exec :: (load (s128), addrspace 3)
+    undef %9.sub0_sub1_sub2_sub3:av_256_align2 = DS_READ_B128_gfx9 %2, 512, 0, implicit $exec :: (load (s128), addrspace 3)
+    %9.sub4_sub5_sub6_sub7:av_256_align2 = DS_READ_B128_gfx9 %2, 768, 0, implicit $exec :: (load (s128), addrspace 3)
+    undef %10.sub0_sub1_sub2_sub3:av_256_align2 = DS_READ_B128_gfx9 %2, 0, 0, implicit $exec :: (load (s128), addrspace 3)
+    %10.sub4_sub5_sub6_sub7:av_256_align2 = DS_READ_B128_gfx9 %2, 256, 0, implicit $exec :: (load (s128), addrspace 3)
+    undef %11.sub0_sub1_sub2_sub3:av_256_align2 = DS_READ_B128_gfx9 %2, 512, 0, implicit $exec :: (load (s128), addrspace 3)
+    %11.sub4_sub5_sub6_sub7:av_256_align2 = DS_READ_B128_gfx9 %2, 768, 0, implicit $exec :: (load (s128), addrspace 3)
+    ATOMIC_FENCE 5, 2
+    undef %12.sub0_sub1_sub2_sub3:av_256_align2 = DS_READ_B128_gfx9 %2, 0, 0, implicit $exec :: (load (s128), addrspace 3)
+    %12.sub4_sub5_sub6_sub7:av_256_align2 = DS_READ_B128_gfx9 %2, 0, 0, implicit $exec :: (load (s128), addrspace 3)
+    undef %13.sub0_sub1_sub2_sub3:av_256_align2 = DS_READ_B128_gfx9 %2, 0, 0, implicit $exec :: (load (s128), addrspace 3)
+    %14:vgpr_32 = V_XOR_B32_e32 96, %2, implicit $exec
+    %13.sub4_sub5_sub6_sub7:av_256_align2 = DS_READ_B128_gfx9 %14, 0, 0, implicit $exec :: (load (s128), addrspace 3)
+    early-clobber %15:vreg_512_align2 = V_MFMA_F32_32X32X64_F8F6F4_f8_f8_vgprcd_e64 %3, %12, 0, 0, 0, implicit $mode, implicit $exec
+    %15:vreg_512_align2 = V_MFMA_F32_32X32X64_F8F6F4_f8_f8_mac_vgprcd_e64 %5, %13, %15, 0, 0, implicit $mode, implicit $exec
+    early-clobber %16:vreg_512_align2 = V_MFMA_F32_32X32X64_F8F6F4_f8_f8_vgprcd_e64 %8, %12, 0, 0, 0, implicit $mode, implicit $exec
+    %16:vreg_512_align2 = V_MFMA_F32_32X32X64_F8F6F4_f8_f8_mac_vgprcd_e64 %9, %13, %16, 0, 0, implicit $mode, implicit $exec
+    undef %17.sub0_sub1_sub2_sub3:av_256_align2 = DS_READ_B128_gfx9 %2, 0, 0, implicit $exec :: (load (s128), addrspace 3)
+    %17.sub4_sub5_sub6_sub7:av_256_align2 = DS_READ_B128_gfx9 %14, 0, 0, implicit $exec :: (load (s128), addrspace 3)
+    early-clobber %18:vreg_512_align2 = V_MFMA_F32_32X32X64_F8F6F4_f8_f8_vgprcd_e64 %7, %13, 0, 0, 0, implicit $mode, implicit $exec
+    %18:vreg_512_align2 = V_MFMA_F32_32X32X64_F8F6F4_f8_f8_mac_vgprcd_e64 %7, %17, %18, 0, 0, implicit $mode, implicit $exec
+    early-clobber %19:vreg_512_align2 = V_MFMA_F32_32X32X64_F8F6F4_f8_f8_vgprcd_e64 %10, %13, 0, 0, 0, implicit $mode, implicit $exec
+    %19:vreg_512_align2 = V_MFMA_F32_32X32X64_F8F6F4_f8_f8_mac_vgprcd_e64 %11, %17, %19, 0, 0, implicit $mode, implicit $exec
+    %20:vreg_64_align2 = nofpexcept V_PK_FMA_F32 8, %15.sub0_sub1, 0, %4.sub0_sub1, 0, 0, 0, 0, 0, 0, 0, implicit $mode, implicit $exec
+    %21:vreg_64_align2 = nofpexcept V_PK_FMA_F32 8, %16.sub0_sub1, 0, %4.sub2_sub3, 8, %20, 0, 0, 0, 0, 0, implicit $mode, implicit $exec
+    S_BRANCH %bb.1
+...

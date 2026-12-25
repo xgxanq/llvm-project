@@ -1548,6 +1548,19 @@ bool GCNSchedStage::initGCNRegion() {
 
   PressureBefore = DAG.Pressure[RegionIdx];
 
+  VGPRPlacementBefore.reset();
+  // The placement estimator models a single VGPR file. For a fixed VGPR
+  // budget, compare the two orders only when neither uses explicit AGPRs.
+  if (ST.hasGFX90AInsts() && !MFI.getDynamicVGPRBlockSize() &&
+      (StageID == GCNSchedStageID::UnclusteredHighRPReschedule ||
+       StageID == GCNSchedStageID::ClusteredLowOccupancyReschedule) &&
+      DAG.MinOccupancy > 1 && PressureBefore.getOccupancy(ST, 0) > 1 &&
+      PressureBefore.getAGPRNum() == 0) {
+    VGPRPlacementBefore = estimateGreedyVGPRPressure(
+        DAG.begin(), DAG.end(), DAG.LiveIns[RegionIdx], *DAG.LIS,
+        MF.getRegInfo(), *ST.getRegisterInfo());
+  }
+
   LLVM_DEBUG(
       dbgs() << "Pressure before scheduling:\nRegion live-ins:"
              << print(DAG.LiveIns[RegionIdx], DAG.MRI)
@@ -1698,11 +1711,29 @@ void GCNSchedStage::checkScheduling() {
   unsigned DynamicVGPRBlockSize = DAG.MFI.getDynamicVGPRBlockSize();
 
   bool UnifiedVGPRFile = ST.hasGFX90AInsts();
+  unsigned TargetOccupancy =
+      std::min(S.getTargetOccupancy(), DAG.getMaxOccupancy());
+  bool PlacementRisk = false;
+  if (VGPRPlacementBefore && PressureAfter.getAGPRNum() == 0) {
+    unsigned WavesBefore =
+        std::min(TargetOccupancy, PressureBefore.getOccupancy(ST, 0));
+    unsigned Before = PressureBefore.getVGPRNum(true);
+    unsigned After = PressureAfter.getVGPRNum(true);
+    if (WavesBefore > 1 && Before < After) {
+      unsigned Budget = ST.getMaxNumVGPRs(WavesBefore, 0);
+      if (After <= Budget && *VGPRPlacementBefore <= Budget) {
+        unsigned VGPRPlacementAfter = estimateGreedyVGPRPressure(
+            DAG.begin(), DAG.end(), DAG.LiveIns[RegionIdx], *DAG.LIS,
+            MF.getRegInfo(), *ST.getRegisterInfo());
+        PlacementRisk = VGPRPlacementAfter > Budget;
+      }
+    }
+  }
   unsigned VectorCriticalLimit =
       UnifiedVGPRFile ? S.UnifiedVGPRCriticalLimit : S.VGPRCriticalLimit;
   // Fitting the combined occupancy budget does not rule out spilling in one
   // bank. Keep the per-bank excess checks before taking this early exit.
-  if (PressureAfter.getSGPRNum() <= S.SGPRCriticalLimit &&
+  if (!PlacementRisk && PressureAfter.getSGPRNum() <= S.SGPRCriticalLimit &&
       PressureAfter.getVGPRNum(UnifiedVGPRFile) <= VectorCriticalLimit &&
       (!UnifiedVGPRFile ||
        (PressureAfter.getArchVGPRNum() <= S.VGPRExcessLimit &&
@@ -1714,8 +1745,6 @@ void GCNSchedStage::checkScheduling() {
     return;
   }
 
-  unsigned TargetOccupancy =
-      std::min(S.getTargetOccupancy(), DAG.getMaxOccupancy());
   unsigned WavesAfter = std::min(
       TargetOccupancy, PressureAfter.getOccupancy(ST, DynamicVGPRBlockSize));
   unsigned WavesBefore = std::min(
@@ -1727,11 +1756,13 @@ void GCNSchedStage::checkScheduling() {
   // scheduled region. We might still be able to revert scheduling if the
   // occupancy before was higher, or if the current schedule has register
   // pressure higher than the excess limits which could lead to more spilling.
-  unsigned NewOccupancy = std::max(WavesAfter, WavesBefore);
+  unsigned NewOccupancy =
+      PlacementRisk ? WavesBefore : std::max(WavesAfter, WavesBefore);
 
   // Allow memory bound functions to drop to 4 waves if not limited by an
   // attribute.
-  if (WavesAfter < WavesBefore && WavesAfter < DAG.MinOccupancy &&
+  if (!PlacementRisk && WavesAfter < WavesBefore &&
+      WavesAfter < DAG.MinOccupancy &&
       WavesAfter >= MFI.getMinAllowedOccupancy()) {
     LLVM_DEBUG(dbgs() << "Function is memory bound, allow occupancy drop up to "
                       << MFI.getMinAllowedOccupancy() << " waves\n");
@@ -1761,9 +1792,8 @@ void GCNSchedStage::checkScheduling() {
     DAG.RegionsWithExcessRP[RegionIdx] = true;
   }
 
-  // Revert if this region's schedule would cause a drop in occupancy or
-  // spilling.
-  if (shouldRevertScheduling(WavesAfter)) {
+  // Revert if this region's schedule may cost occupancy or cause spilling.
+  if (PlacementRisk || shouldRevertScheduling(WavesAfter)) {
     modifyRegionSchedule(RegionIdx, Unsched);
     std::tie(DAG.RegionBegin, DAG.RegionEnd) = DAG.Regions[RegionIdx];
   } else {

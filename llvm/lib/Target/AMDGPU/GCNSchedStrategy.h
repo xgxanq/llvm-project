@@ -414,6 +414,9 @@ protected:
   // RP before scheduling the current region.
   GCNRegPressure PressureBefore;
 
+  // Live-interval VGPR estimate for the original order of a rescheduled region.
+  std::optional<unsigned> VGPRPlacementBefore;
+
   // RP after scheduling the current region.
   GCNRegPressure PressureAfter;
 
