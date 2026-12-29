@@ -422,6 +422,7 @@ protected:
 
   // RP before scheduling the current region.
   GCNRegPressure PressureBefore;
+  std::optional<BankedPressure> BankedPressureBefore;
 
   // RP after scheduling the current region.
   GCNRegPressure PressureAfter;
@@ -429,6 +430,9 @@ protected:
   std::vector<std::unique_ptr<ScheduleDAGMutation>> SavedMutations;
 
   GCNSchedStage(GCNSchedStageID StageID, GCNScheduleDAGMILive &DAG);
+
+  bool checkPrefetchTiming() const;
+  bool losesLoopPrefetch() const;
 
 public:
   // Initialize state for a scheduling stage. Returns false if the current stage

@@ -1,0 +1,324 @@
+# RUN: sed '/; resource-only$/d' %s > %t.mir
+# RUN: llc -mtriple=amdgpu9.50-amd-amdhsa -mcpu=gfx950 -run-pass=machine-scheduler -verify-machineinstrs %t.mir -o - | FileCheck %s --check-prefix=LATE
+# RUN: llc -mtriple=amdgpu9.50-amd-amdhsa -mcpu=gfx950 -run-pass=machine-scheduler -verify-machineinstrs -amdgpu-preserve-loop-prefetch %t.mir -o - | FileCheck %s --check-prefix=EARLY
+# RUN: llc -mtriple=amdgpu9.50-amd-amdhsa -mcpu=gfx950 -run-pass=machine-scheduler -verify-machineinstrs %s -o %t.resource.off.mir
+# RUN: llc -mtriple=amdgpu9.50-amd-amdhsa -mcpu=gfx950 -run-pass=machine-scheduler -verify-machineinstrs -amdgpu-preserve-loop-prefetch %s -o %t.resource.on.mir
+# RUN: diff %t.resource.off.mir %t.resource.on.mir
+
+# The incoming loop schedule sends index and cache loads before converting
+# the previous iteration's cache data. The MaxOccupancy candidate defers
+# those loads, shortening the time until their next-iteration use. The
+# opt-in acceptance keeps the earlier loads when that costs no resources.
+# The resource-only live-outs raise original vector pressure and give the
+# candidate a register-block benefit, so its original acceptance wins.
+
+# LATE-LABEL: bb.1:
+# LATE-NOT: BUFFER_LOAD_DWORD_OFFEN
+# LATE: V_CVT_SCALEF32_PK_BF16_FP8_e64
+# LATE: BUFFER_LOAD_DWORD_OFFEN
+# EARLY-LABEL: bb.1:
+# EARLY-NOT: V_CVT_SCALEF32_PK_BF16_FP8_e64
+# EARLY: BUFFER_LOAD_DWORD_OFFEN
+# EARLY: V_CVT_SCALEF32_PK_BF16_FP8_e64
+
+--- |
+  define amdgpu_kernel void @prefetch() #0 {
+    ret void
+  }
+  attributes #0 = { "amdgpu-waves-per-eu"="1,1" "amdgpu-agpr-alloc"="0" "amdgpu-flat-work-group-size"="1,256" }
+...
+---
+name: prefetch
+tracksRegLiveness: true
+machineFunctionInfo:
+  ldsSize: 79232
+  occupancy: 1
+  isEntryFunction: true
+body: |
+  bb.0:
+    successors: %bb.1
+    %0:av_128_align2 = IMPLICIT_DEF
+    %1:av_128_align2 = IMPLICIT_DEF
+    %2:av_128_align2 = IMPLICIT_DEF
+    %3:av_128_align2 = IMPLICIT_DEF
+    %4:av_128_align2 = IMPLICIT_DEF
+    %5:av_128_align2 = IMPLICIT_DEF
+    %6:av_128_align2 = IMPLICIT_DEF
+    %7:av_128_align2 = IMPLICIT_DEF
+    %8:av_128_align2 = IMPLICIT_DEF
+    %9:av_128_align2 = IMPLICIT_DEF
+    %10:av_128_align2 = IMPLICIT_DEF
+    %11:av_128_align2 = IMPLICIT_DEF
+    %12:av_128_align2 = IMPLICIT_DEF
+    %13:av_128_align2 = IMPLICIT_DEF
+    %14:av_128_align2 = IMPLICIT_DEF
+    %15:av_128_align2 = IMPLICIT_DEF
+    %16:sreg_32 = IMPLICIT_DEF
+    %17:vreg_128_align2 = IMPLICIT_DEF
+    %18:vreg_128_align2 = IMPLICIT_DEF
+    %19:vreg_128_align2 = IMPLICIT_DEF
+    %20:vreg_128_align2 = IMPLICIT_DEF
+    %21:vreg_128_align2 = IMPLICIT_DEF
+    %22:vreg_128_align2 = IMPLICIT_DEF
+    %23:vreg_128_align2 = IMPLICIT_DEF
+    %24:vreg_128_align2 = IMPLICIT_DEF
+    %25:vreg_64_align2 = IMPLICIT_DEF
+    %26:vreg_64_align2 = IMPLICIT_DEF
+    %27:sreg_32 = IMPLICIT_DEF
+    %28:sreg_32_xm0_xexec = IMPLICIT_DEF
+    %29:vgpr_32 = IMPLICIT_DEF
+    %30:sgpr_128 = IMPLICIT_DEF
+    %31:sgpr_128 = IMPLICIT_DEF
+    %32:sreg_32 = IMPLICIT_DEF
+    %33:vgpr_32 = IMPLICIT_DEF
+    %34:vgpr_32 = IMPLICIT_DEF
+    %35:vgpr_32 = IMPLICIT_DEF
+    %39:vgpr_32 = IMPLICIT_DEF
+    %40:vgpr_32 = IMPLICIT_DEF
+    %47:vreg_64_align2 = IMPLICIT_DEF
+    %48:vreg_64_align2 = IMPLICIT_DEF
+    %49:vreg_64_align2 = IMPLICIT_DEF
+    %70:vgpr_32 = IMPLICIT_DEF
+    %71:vreg_128_align2 = IMPLICIT_DEF
+    %72:vreg_128_align2 = IMPLICIT_DEF
+    %73:vreg_128_align2 = IMPLICIT_DEF
+    %74:vreg_128_align2 = IMPLICIT_DEF
+    %75:vreg_128_align2 = IMPLICIT_DEF
+    %76:vreg_128_align2 = IMPLICIT_DEF
+    %77:vreg_128_align2 = IMPLICIT_DEF
+    %78:vreg_128_align2 = IMPLICIT_DEF
+    %79:vreg_128_align2 = IMPLICIT_DEF
+    %80:vreg_128_align2 = IMPLICIT_DEF
+    %81:vreg_128_align2 = IMPLICIT_DEF
+    %82:vreg_128_align2 = IMPLICIT_DEF
+    %83:vreg_128_align2 = IMPLICIT_DEF
+    %84:vreg_128_align2 = IMPLICIT_DEF
+    %85:vreg_128_align2 = IMPLICIT_DEF
+    %86:vreg_128_align2 = IMPLICIT_DEF
+    %87:vreg_128_align2 = IMPLICIT_DEF
+    %88:vgpr_32 = IMPLICIT_DEF
+    %89:vreg_128_align2 = IMPLICIT_DEF
+    %90:vgpr_32 = IMPLICIT_DEF
+    %91:av_128_align2 = IMPLICIT_DEF
+    %92:av_128_align2 = IMPLICIT_DEF
+    %94:av_128_align2 = IMPLICIT_DEF
+    %99:av_128_align2 = IMPLICIT_DEF
+    %101:av_128_align2 = IMPLICIT_DEF
+    %102:av_128_align2 = IMPLICIT_DEF
+    %103:av_128_align2 = IMPLICIT_DEF
+    %104:av_128_align2 = IMPLICIT_DEF
+    %106:av_128_align2 = IMPLICIT_DEF
+    %123:vgpr_32 = IMPLICIT_DEF
+    %127:vreg_64_align2 = IMPLICIT_DEF
+    %128:vreg_64_align2 = IMPLICIT_DEF
+    %129:vgpr_32 = IMPLICIT_DEF
+    %132:vreg_64_align2 = IMPLICIT_DEF
+    %133:vgpr_32 = IMPLICIT_DEF
+    %134:vgpr_32 = IMPLICIT_DEF
+    %135:vgpr_32 = IMPLICIT_DEF
+    %138:av_128_align2 = IMPLICIT_DEF
+    %139:av_128_align2 = IMPLICIT_DEF
+    %140:av_128_align2 = IMPLICIT_DEF
+    %141:av_128_align2 = IMPLICIT_DEF
+    %142:av_128_align2 = IMPLICIT_DEF
+    %143:av_128_align2 = IMPLICIT_DEF
+    %144:av_128_align2 = IMPLICIT_DEF
+    %145:av_128_align2 = IMPLICIT_DEF
+    %146:av_128_align2 = IMPLICIT_DEF
+    %147:vreg_128_align2 = IMPLICIT_DEF
+    %149:vreg_128_align2 = IMPLICIT_DEF
+    %152:vreg_128_align2 = IMPLICIT_DEF
+    %155:vreg_128_align2 = IMPLICIT_DEF
+    %158:vreg_128_align2 = IMPLICIT_DEF
+    %161:sgpr_64 = IMPLICIT_DEF
+    %162:vreg_128_align2 = IMPLICIT_DEF
+    %163:vreg_64_align2 = IMPLICIT_DEF
+    %164:sreg_32 = IMPLICIT_DEF
+    S_BRANCH %bb.1
+  bb.1:
+    successors: %bb.2, %bb.1
+
+    %36:vgpr_32 = V_MIN_I32_e32 %16, %33, implicit $exec
+    %37:vgpr_32 = V_LSHLREV_B32_e32 2, %34, implicit $exec
+    %38:vgpr_32 = BUFFER_LOAD_DWORD_OFFEN %37, %30, 0, 0, 0, 0, implicit $exec
+    %41:vgpr_32 = V_LSHLREV_B32_e32 2, %35, implicit $exec
+    %42:vgpr_32 = BUFFER_LOAD_DWORD_OFFEN %41, %30, 0, 0, 0, 0, implicit $exec
+    %43:vgpr_32 = V_LSHLREV_B32_e32 2, %36, implicit $exec
+    %44:vgpr_32 = BUFFER_LOAD_DWORD_OFFEN %43, %30, 0, 0, 0, 0, implicit $exec
+    %45:vreg_64_align2, dead %46:sreg_64 = V_MAD_U64_U32_e64 %38, %28, %163, 0, implicit $exec
+    %50:vreg_64_align2, dead %51:sreg_64 = V_MAD_U64_U32_e64 %39, %28, %163, 0, implicit $exec
+    %52:vreg_64_align2, dead %53:sreg_64 = V_MAD_U64_U32_e64 %40, %28, %163, 0, implicit $exec
+    %54:vreg_64_align2, dead %55:sreg_64 = V_MAD_U64_U32_e64 %42, %28, %163, 0, implicit $exec
+    %56:vreg_64_align2, dead %57:sreg_64 = V_MAD_U64_U32_e64 %44, %28, %163, 0, implicit $exec
+    %58:av_128_align2 = BUFFER_LOAD_DWORDX4_OFFEN %45.sub0, %31, 0, 0, 0, 0, implicit $exec
+    %59:av_128_align2 = BUFFER_LOAD_DWORDX4_OFFEN %47.sub0, %31, 0, 0, 0, 0, implicit $exec
+    %60:av_128_align2 = BUFFER_LOAD_DWORDX4_OFFEN %48.sub0, %31, 0, 0, 0, 0, implicit $exec
+    %61:av_128_align2 = BUFFER_LOAD_DWORDX4_OFFEN %49.sub0, %31, 0, 0, 0, 0, implicit $exec
+    %62:av_128_align2 = BUFFER_LOAD_DWORDX4_OFFEN %50.sub0, %31, 0, 0, 0, 0, implicit $exec
+    %63:av_128_align2 = BUFFER_LOAD_DWORDX4_OFFEN %52.sub0, %31, 0, 0, 0, 0, implicit $exec
+    %64:av_128_align2 = BUFFER_LOAD_DWORDX4_OFFEN %54.sub0, %31, 0, 0, 0, 0, implicit $exec
+    %65:av_128_align2 = BUFFER_LOAD_DWORDX4_OFFEN %56.sub0, %31, 0, 0, 0, 0, implicit $exec
+    %66:vgpr_32 = V_ADD_U32_e32 %32, %29, implicit $exec
+    %67:vgpr_32 = V_MIN_I32_e32 %16, %66, implicit $exec
+    %wide0:vreg_512_align2 = IMPLICIT_DEF ; resource-only
+    %wide1:vreg_512_align2 = IMPLICIT_DEF ; resource-only
+    %wide2:vreg_512_align2 = IMPLICIT_DEF ; resource-only
+    %wide3:vreg_512_align2 = IMPLICIT_DEF ; resource-only
+    %68:vgpr_32 = V_LSHLREV_B32_e32 2, %67, implicit $exec
+    %69:vgpr_32 = BUFFER_LOAD_DWORD_OFFEN %68, %30, 0, 0, 0, 0, implicit $exec
+    undef %72.sub0:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %17.sub0, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %72.sub1:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %17.sub0, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %72.sub2:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %17.sub1, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %72.sub3:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %17.sub1, 0, 1065353216, 0, implicit $mode, implicit $exec
+    undef %71.sub0:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %17.sub2, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %71.sub1:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %17.sub2, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %71.sub2:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %17.sub3, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %71.sub3:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %17.sub3, 0, 1065353216, 0, implicit $mode, implicit $exec
+    undef %74.sub0:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %18.sub0, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %74.sub1:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %18.sub0, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %74.sub2:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %18.sub1, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %74.sub3:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %18.sub1, 0, 1065353216, 0, implicit $mode, implicit $exec
+    undef %73.sub0:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %18.sub2, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %73.sub1:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %18.sub2, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %73.sub2:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %18.sub3, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %73.sub3:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %18.sub3, 0, 1065353216, 0, implicit $mode, implicit $exec
+    DS_WRITE_B128_gfx9 %70, %71, 16, 0, implicit $exec
+    DS_WRITE_B128_gfx9 %70, %72, 0, 0, implicit $exec
+    DS_WRITE_B128_gfx9 %70, %73, 8464, 0, implicit $exec
+    DS_WRITE_B128_gfx9 %70, %74, 8448, 0, implicit $exec
+    undef %76.sub0:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %19.sub0, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %76.sub1:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %19.sub0, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %76.sub2:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %19.sub1, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %76.sub3:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %19.sub1, 0, 1065353216, 0, implicit $mode, implicit $exec
+    undef %75.sub0:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %19.sub2, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %75.sub1:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %19.sub2, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %75.sub2:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %19.sub3, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %75.sub3:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %19.sub3, 0, 1065353216, 0, implicit $mode, implicit $exec
+    undef %78.sub0:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %20.sub0, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %78.sub1:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %20.sub0, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %78.sub2:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %20.sub1, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %78.sub3:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %20.sub1, 0, 1065353216, 0, implicit $mode, implicit $exec
+    undef %77.sub0:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %20.sub2, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %77.sub1:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %20.sub2, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %77.sub2:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %20.sub3, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %77.sub3:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %20.sub3, 0, 1065353216, 0, implicit $mode, implicit $exec
+    DS_WRITE_B128_gfx9 %70, %75, 17040, 0, implicit $exec
+    DS_WRITE_B128_gfx9 %70, %76, 17024, 0, implicit $exec
+    DS_WRITE_B128_gfx9 %70, %77, 25488, 0, implicit $exec
+    DS_WRITE_B128_gfx9 %70, %78, 25472, 0, implicit $exec
+    undef %80.sub0:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %21.sub0, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %80.sub1:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %21.sub0, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %80.sub2:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %21.sub1, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %80.sub3:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %21.sub1, 0, 1065353216, 0, implicit $mode, implicit $exec
+    undef %79.sub0:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %21.sub2, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %79.sub1:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %21.sub2, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %79.sub2:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %21.sub3, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %79.sub3:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %21.sub3, 0, 1065353216, 0, implicit $mode, implicit $exec
+    undef %82.sub0:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %22.sub0, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %82.sub1:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %22.sub0, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %82.sub2:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %22.sub1, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %82.sub3:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %22.sub1, 0, 1065353216, 0, implicit $mode, implicit $exec
+    undef %81.sub0:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %22.sub2, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %81.sub1:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %22.sub2, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %81.sub2:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %22.sub3, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %81.sub3:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %22.sub3, 0, 1065353216, 0, implicit $mode, implicit $exec
+    DS_WRITE_B128_gfx9 %70, %79, -31472, 0, implicit $exec
+    DS_WRITE_B128_gfx9 %70, %80, -31488, 0, implicit $exec
+    DS_WRITE_B128_gfx9 %70, %81, -23024, 0, implicit $exec
+    DS_WRITE_B128_gfx9 %70, %82, -23040, 0, implicit $exec
+    undef %84.sub0:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %23.sub0, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %84.sub1:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %23.sub0, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %84.sub2:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %23.sub1, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %84.sub3:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %23.sub1, 0, 1065353216, 0, implicit $mode, implicit $exec
+    undef %83.sub0:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %23.sub2, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %83.sub1:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %23.sub2, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %83.sub2:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %23.sub3, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %83.sub3:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %23.sub3, 0, 1065353216, 0, implicit $mode, implicit $exec
+    undef %86.sub0:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %24.sub0, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %86.sub1:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %24.sub0, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %86.sub2:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %24.sub1, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %86.sub3:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %24.sub1, 0, 1065353216, 0, implicit $mode, implicit $exec
+    undef %85.sub0:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %24.sub2, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %85.sub1:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %24.sub2, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %85.sub2:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %24.sub3, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %85.sub3:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %24.sub3, 0, 1065353216, 0, implicit $mode, implicit $exec
+    DS_WRITE_B128_gfx9 %70, %83, -14448, 0, implicit $exec
+    DS_WRITE_B128_gfx9 %70, %84, -14464, 0, implicit $exec
+    DS_WRITE_B128_gfx9 %70, %85, -6000, 0, implicit $exec
+    DS_WRITE_B128_gfx9 %70, %86, -6016, 0, implicit $exec
+    undef %87.sub0:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %25.sub0, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %87.sub1:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %25.sub0, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %87.sub2:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %25.sub1, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %87.sub3:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %25.sub1, 0, 1065353216, 0, implicit $mode, implicit $exec
+    undef %89.sub0:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %26.sub0, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %89.sub1:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %26.sub0, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %89.sub2:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 0, %26.sub1, 0, 1065353216, 0, implicit $mode, implicit $exec
+    %89.sub3:vreg_128_align2 = V_CVT_SCALEF32_PK_BF16_FP8_e64 4, %26.sub1, 0, 1065353216, 0, implicit $mode, implicit $exec
+    DS_WRITE_B128_gfx9 %88, %87, 0, 0, implicit $exec
+    DS_WRITE_B128_gfx9 %88, %89, 4608, 0, implicit $exec
+    %93:av_128_align2 = DS_READ_B128_gfx9 %90, 128, 0, implicit $exec
+    %96:av_128_align2 = DS_READ_B128_gfx9 %90, 272, 0, implicit $exec
+    %95:av_128_align2 = DS_READ_B128_gfx9 %90, 256, 0, implicit $exec
+    %98:av_128_align2 = DS_READ_B128_gfx9 %90, 400, 0, implicit $exec
+    %97:av_128_align2 = DS_READ_B128_gfx9 %90, 384, 0, implicit $exec
+    %100:av_128_align2 = DS_READ_B128_gfx9 %90, 544, 0, implicit $exec
+    %105:av_128_align2 = DS_READ_B128_gfx9 %90, 912, 0, implicit $exec
+    %107:vreg_128_align2 = V_MFMA_F32_16X16X32_BF16_vgprcd_e64 %91, %0, 0, 0, 0, 0, implicit $mode, implicit $exec
+    %108:vreg_128_align2 = V_MFMA_F32_16X16X32_BF16_vgprcd_e64 %92, %4, %107, 0, 0, 0, implicit $mode, implicit $exec
+    %109:vreg_128_align2 = V_MFMA_F32_16X16X32_BF16_vgprcd_e64 %93, %1, %108, 0, 0, 0, implicit $mode, implicit $exec
+    %110:vreg_128_align2 = V_MFMA_F32_16X16X32_BF16_vgprcd_e64 %94, %5, %109, 0, 0, 0, implicit $mode, implicit $exec
+    %111:vreg_128_align2 = V_MFMA_F32_16X16X32_BF16_vgprcd_e64 %95, %2, %110, 0, 0, 0, implicit $mode, implicit $exec
+    %112:vreg_128_align2 = V_MFMA_F32_16X16X32_BF16_vgprcd_e64 %96, %6, %111, 0, 0, 0, implicit $mode, implicit $exec
+    %113:vreg_128_align2 = V_MFMA_F32_16X16X32_BF16_vgprcd_e64 %97, %3, %112, 0, 0, 0, implicit $mode, implicit $exec
+    %114:vreg_128_align2 = V_MFMA_F32_16X16X32_BF16_vgprcd_e64 %98, %7, %113, 0, 0, 0, implicit $mode, implicit $exec
+    %115:vreg_128_align2 = V_MFMA_F32_16X16X32_BF16_vgprcd_e64 %99, %8, %114, 0, 0, 0, implicit $mode, implicit $exec
+    %116:vreg_128_align2 = V_MFMA_F32_16X16X32_BF16_vgprcd_e64 %100, %12, %115, 0, 0, 0, implicit $mode, implicit $exec
+    %117:vreg_128_align2 = V_MFMA_F32_16X16X32_BF16_vgprcd_e64 %101, %9, %116, 0, 0, 0, implicit $mode, implicit $exec
+    %118:vreg_128_align2 = V_MFMA_F32_16X16X32_BF16_vgprcd_e64 %102, %13, %117, 0, 0, 0, implicit $mode, implicit $exec
+    %119:vreg_128_align2 = V_MFMA_F32_16X16X32_BF16_vgprcd_e64 %103, %10, %118, 0, 0, 0, implicit $mode, implicit $exec
+    %120:vreg_128_align2 = V_MFMA_F32_16X16X32_BF16_vgprcd_e64 %104, %14, %119, 0, 0, 0, implicit $mode, implicit $exec
+    %121:vreg_128_align2 = V_MFMA_F32_16X16X32_BF16_vgprcd_e64 %105, %11, %120, 0, 0, 0, implicit $mode, implicit $exec
+    %122:vreg_128_align2 = V_MFMA_F32_16X16X32_BF16_vgprcd_e64 %106, %15, %121, 0, 0, 0, implicit $mode, implicit $exec
+    %124:av_128_align2 = DS_READ_B128_gfx9 %123, 0, 0, implicit $exec
+    %125:av_128_align2 = DS_READ_B128_gfx9 %123, 16, 0, implicit $exec
+    %126:vreg_128_align2 = V_MFMA_F32_16X16X32_BF16_vgprcd_e64 %124, %162, %122, 0, 0, 0, implicit $mode, implicit $exec
+    %144.sub2_sub3:av_128_align2 = DS_READ_B64_TR_B16 %129, 13456, 0, implicit $exec
+    undef %145.sub0_sub1:av_128_align2 = DS_READ_B64_TR_B16 %129, 912, 0, implicit $exec
+    %145.sub2_sub3:av_128_align2 = DS_READ_B64_TR_B16 %129, 5136, 0, implicit $exec
+    undef %146.sub0_sub1:av_128_align2 = DS_READ_B64_TR_B16 %129, 9360, 0, implicit $exec
+    %146.sub2_sub3:av_128_align2 = DS_READ_B64_TR_B16 %129, 13584, 0, implicit $exec
+    %130:vreg_64_align2 = nofpexcept V_PK_MUL_F32 8, %161, 8, %127, 0, 0, 0, 0, 0, implicit $mode, implicit $exec
+    %131:vreg_64_align2 = nofpexcept V_PK_MUL_F32 8, %161, 8, %128, 0, 0, 0, 0, 0, implicit $mode, implicit $exec
+    undef %132.sub0:vreg_64_align2 = V_CVT_PK_BF16_F32_e64 0, %130.sub0, 0, %130.sub1, 0, 0, implicit $mode, implicit $exec
+    %132.sub1:vreg_64_align2 = V_CVT_PK_BF16_F32_e64 0, %131.sub0, 0, %131.sub1, 0, 0, implicit $mode, implicit $exec
+    ATOMIC_FENCE 5, 2
+    S_BARRIER
+    ATOMIC_FENCE 4, 2
+    DS_WRITE_B64_gfx9 %133, %132, 0, 0, implicit $exec
+    ATOMIC_FENCE 5, 2
+    S_BARRIER
+    ATOMIC_FENCE 4, 2
+    undef %137.sub0_sub1_sub2_sub3:vreg_192_align2 = DS_READ2_B64_gfx9 %134, 0, 32, 0, implicit $exec
+    undef %136.sub2_sub3_sub4_sub5:vreg_192_align2 = DS_READ2_B64_gfx9 %135, 128, 160, 0, implicit $exec
+    %148:vreg_128_align2 = V_MFMA_F32_16X16X32_BF16_vgprcd_e64 %138, %137.sub2_sub3_sub4_sub5, %147, 0, 0, 0, implicit $mode, implicit $exec
+    %150:vreg_128_align2 = V_MFMA_F32_16X16X32_BF16_vgprcd_e64 %139, %136.sub0_sub1_sub2_sub3, %149, 0, 0, 0, implicit $mode, implicit $exec
+    %151:vreg_128_align2 = V_MFMA_F32_16X16X32_BF16_vgprcd_e64 %140, %137.sub2_sub3_sub4_sub5, %150, 0, 0, 0, implicit $mode, implicit $exec
+    %153:vreg_128_align2 = V_MFMA_F32_16X16X32_BF16_vgprcd_e64 %141, %136.sub0_sub1_sub2_sub3, %152, 0, 0, 0, implicit $mode, implicit $exec
+    %154:vreg_128_align2 = V_MFMA_F32_16X16X32_BF16_vgprcd_e64 %142, %137.sub2_sub3_sub4_sub5, %153, 0, 0, 0, implicit $mode, implicit $exec
+    %156:vreg_128_align2 = V_MFMA_F32_16X16X32_BF16_vgprcd_e64 %143, %136.sub0_sub1_sub2_sub3, %155, 0, 0, 0, implicit $mode, implicit $exec
+    %157:vreg_128_align2 = V_MFMA_F32_16X16X32_BF16_vgprcd_e64 %144, %137.sub2_sub3_sub4_sub5, %156, 0, 0, 0, implicit $mode, implicit $exec
+    %159:vreg_128_align2 = V_MFMA_F32_16X16X32_BF16_vgprcd_e64 %145, %136.sub0_sub1_sub2_sub3, %158, 0, 0, 0, implicit $mode, implicit $exec
+    %160:vreg_128_align2 = V_MFMA_F32_16X16X32_BF16_vgprcd_e64 %146, %137.sub2_sub3_sub4_sub5, %159, 0, 0, 0, implicit $mode, implicit $exec
+    %23.sub1:vreg_128_align2 = COPY %64.sub1
+    %23.sub2:vreg_128_align2 = COPY %64.sub2
+    %23.sub3:vreg_128_align2 = COPY %64.sub3
+    undef %24.sub0:vreg_128_align2 = COPY %65.sub0
+    %24.sub1:vreg_128_align2 = COPY %65.sub1
+    %24.sub2:vreg_128_align2 = COPY %65.sub2
+    %24.sub3:vreg_128_align2 = COPY %65.sub3
+    S_CMP_LG_U32 %164, %27, implicit-def $scc
+    S_CBRANCH_SCC1 %bb.1, implicit $scc
+  bb.2:
+    S_NOP 0, implicit %wide0, implicit %wide1, implicit %wide2, implicit %wide3 ; resource-only
+    S_ENDPGM 0
+...

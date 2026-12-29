@@ -40,12 +40,18 @@
 #include "llvm/CodeGen/RegisterPressure.h"
 #include "llvm/MC/MCSchedule.h"
 #include "llvm/MC/TargetRegistry.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorHandling.h"
 #include <limits>
 
 #define DEBUG_TYPE "machine-scheduler"
 
 using namespace llvm;
+
+static cl::opt<bool> PreserveLoopPrefetch(
+    "amdgpu-preserve-loop-prefetch", cl::Hidden,
+    cl::desc(
+        "Prefer keeping early dependent VMEM loads in single-block loops"));
 
 bool VGPRThresholdParser::parse(cl::Option &O, StringRef ArgName, StringRef Arg,
                                 unsigned &Value) {
@@ -1515,6 +1521,27 @@ void GCNSchedStage::BankedPressure::update(const GCNRegPressure &RP,
                      GCNRegPressure::getBankedUnifiedVGPRNum(ArchNum, AccNum));
 }
 
+bool GCNSchedStage::checkPrefetchTiming() const {
+  if (!PreserveLoopPrefetch || !ST.getCLOpts().avgpr_banking ||
+      !ST.hasGFX90AInsts() ||
+      (StageID != GCNSchedStageID::OccInitialSchedule &&
+       StageID != GCNSchedStageID::UnclusteredHighRPReschedule &&
+       StageID != GCNSchedStageID::ClusteredLowOccupancyReschedule &&
+       StageID != GCNSchedStageID::PreRARematerialize) ||
+      !CurrentMBB->isSuccessor(CurrentMBB) ||
+      DAG.RegionsWithIGLPInstrs[RegionIdx])
+    return false;
+
+  // Both ends of the backedge must be in this region. A different region in
+  // the block could stall on an earlier result and change the lookahead.
+  auto IsDebug = [](const MachineInstr &MI) { return MI.isDebugInstr(); };
+  return all_of(make_range(CurrentMBB->begin(), DAG.RegionBegin), IsDebug) &&
+         all_of(make_range(DAG.RegionEnd, CurrentMBB->end()),
+                [](const MachineInstr &MI) {
+                  return MI.isDebugInstr() || MI.isTerminator();
+                });
+}
+
 bool GCNSchedStage::initGCNRegion() {
   // Skip empty scheduling region.
   if (DAG.begin() == DAG.end())
@@ -1557,6 +1584,17 @@ bool GCNSchedStage::initGCNRegion() {
   }
 
   PressureBefore = DAG.Pressure[RegionIdx];
+  BankedPressureBefore.reset();
+  if (checkPrefetchTiming()) {
+    BankedPressureBefore = BankedPressure{};
+    unsigned ArchLimit =
+        DAG.RegClassInfo->getNumAllocatableRegs(&AMDGPU::VGPR_32RegClass);
+    unsigned AccLimit =
+        DAG.RegClassInfo->getNumAllocatableRegs(&AMDGPU::AGPR_32RegClass);
+    DAG.getRealRegPressure(RegionIdx, [&](const GCNRegPressure &RP) {
+      BankedPressureBefore->update(RP, ArchLimit, AccLimit);
+    });
+  }
 
   LLVM_DEBUG(
       dbgs() << "Pressure before scheduling:\nRegion live-ins:"
@@ -1671,8 +1709,72 @@ void PreRARematStage::finalizeGCNRegion() {
   }
 }
 
+static bool isVectorLoad(const SUnit &SU) {
+  const MachineInstr &MI = *SU.getInstr();
+  return SIInstrInfo::isVMEM(MI) && MI.mayLoad() && !MI.mayStore();
+}
+
+static bool isLocalRegDependency(const SDep &Dep) {
+  return Dep.isAssignedRegDep() && !Dep.getSUnit()->isBoundaryNode() &&
+         Register::isVirtualRegister(Dep.getReg());
+}
+
 static auto getScheduledOrder(const GCNScheduleDAGMILive &DAG) {
   return map_range(DAG, [&DAG](MachineInstr &MI) { return DAG.getSUnit(&MI); });
+}
+
+// Look through the copies that carry a prefetched value over a self-edge.
+// Match lanes against their reaching definitions. The same virtual register
+// can denote a different value after another definition in this block.
+static SmallVector<const SUnit *>
+getNextIterationUses(const SUnit &Load, const GCNScheduleDAGMILive &DAG,
+                     const LiveIntervals &LIS) {
+  const MachineBasicBlock &MBB = *Load.getInstr()->getParent();
+  MachineRegisterInfo &MRI = DAG.MF.getRegInfo();
+  const TargetRegisterInfo &TRI = *MRI.getTargetRegisterInfo();
+  SmallVector<const SUnit *> Uses;
+  auto GetLaneMask = [&](const MachineOperand &Op) {
+    return Op.getSubReg() ? TRI.getSubRegIndexLaneMask(Op.getSubReg())
+                          : MRI.getMaxLaneMaskForVReg(Op.getReg());
+  };
+  for (const SDep &Edge : Load.Succs) {
+    if (!isLocalRegDependency(Edge))
+      continue;
+    const MachineInstr &Copy = *Edge.getSUnit()->getInstr();
+    if (!Copy.isCopy())
+      continue;
+    const MachineOperand &Dst = Copy.getOperand(0);
+    Register Reg = Dst.getReg();
+    if (!Reg.isVirtual())
+      continue;
+    const LiveInterval &LI = LIS.getInterval(Reg);
+    LaneBitmask DefLanes = GetLaneMask(Dst);
+    auto FindUses = [&](const LiveRange &Range, LaneBitmask Lanes) {
+      const VNInfo *In = Range.getVNInfoAt(LIS.getMBBStartIdx(&MBB));
+      const VNInfo *Out = Range.getVNInfoBefore(LIS.getMBBEndIdx(&MBB));
+      if (!In || !Out || LIS.getInstructionFromIndex(Out->def) != &Copy)
+        return;
+      for (MachineOperand &Op : MRI.use_nodbg_operands(Reg)) {
+        MachineInstr *Use = Op.getParent();
+        if (Use->getParent() != &MBB || Use->isCopy() || !Op.readsReg() ||
+            (GetLaneMask(Op) & Lanes).none())
+          continue;
+        const SUnit *UseSU = DAG.getSUnit(Use);
+        if (UseSU && Range.Query(LIS.getInstructionIndex(*Use)).valueIn() == In)
+          Uses.push_back(UseSU);
+      }
+    };
+    if (LI.hasSubRanges()) {
+      for (const LiveInterval::SubRange &Range : LI.subranges()) {
+        LaneBitmask Lanes = Range.LaneMask & DefLanes;
+        if (Lanes.any())
+          FindUses(Range, Lanes);
+      }
+    } else if (!Dst.getSubReg()) {
+      FindUses(LI, DefLanes);
+    }
+  }
+  return Uses;
 }
 
 void GCNSchedStage::checkScheduling() {
@@ -1722,6 +1824,21 @@ void GCNSchedStage::checkScheduling() {
     return VGPRNum > MaxVGPRs || BankExcess ||
            RP.getSGPRNum() > ST.getMaxNumSGPRs(MF);
   };
+  auto VGPRBlocks = [&](const BankedPressure &Pressure) {
+    return AMDGPU::IsaInfo::getAllocatedNumVGPRBlocks(ST, Pressure.Unified,
+                                                      DynamicVGPRBlockSize);
+  };
+  if (BankedPressureBefore &&
+      !ExceedsLimits(PressureBefore, *BankedPressureBefore) &&
+      !ExceedsLimits(PressureAfter, BankedPressureAfter) &&
+      PressureBefore.getSGPRNum() <= PressureAfter.getSGPRNum() &&
+      GetWaves(PressureBefore) == GetWaves(PressureAfter) &&
+      VGPRBlocks(*BankedPressureBefore) <= VGPRBlocks(BankedPressureAfter) &&
+      losesLoopPrefetch()) {
+    modifyRegionSchedule(RegionIdx, Unsched);
+    std::tie(DAG.RegionBegin, DAG.RegionEnd) = DAG.Regions[RegionIdx];
+    return;
+  }
 
   unsigned VectorCriticalLimit =
       UnifiedVGPRFile ? S.UnifiedVGPRCriticalLimit : S.VGPRCriticalLimit;
@@ -1810,9 +1927,10 @@ static void printScheduleModel(std::set<std::pair<MachineInstr *, unsigned>,
 #endif
 
 template <typename ScheduleT>
-static ScheduleMetrics
+static std::optional<ScheduleMetrics>
 evaluateSchedule(ScheduleT &&Order, const TargetSchedModel &Model,
-                 DenseMap<unsigned, unsigned> &ReadyCycles) {
+                 DenseMap<unsigned, unsigned> &ReadyCycles,
+                 bool UseDepLatency = false) {
 #ifndef NDEBUG
   std::set<std::pair<MachineInstr *, unsigned>, EarlierIssuingCycle>
       ReadyCyclesSorted;
@@ -1827,8 +1945,17 @@ evaluateSchedule(ScheduleT &&Order, const TargetSchedModel &Model,
       const SUnit *Def = Dep.getSUnit();
       if (!Dep.isAssignedRegDep() || Def->isBoundaryNode())
         continue;
-      unsigned Latency = Model.computeInstrLatency(Def->getInstr());
-      ReadyCycle = std::max(ReadyCycle, ReadyCycles[Def->NodeNum] + Latency);
+      unsigned DefId = Def->NodeNum;
+      if (UseDepLatency) {
+        // This DAG may contain an edge added for the trial schedule.
+        auto DefCycle = ReadyCycles.find(DefId);
+        if (DefCycle == ReadyCycles.end())
+          return std::nullopt;
+        ReadyCycle = std::max(ReadyCycle, DefCycle->second + Dep.getLatency());
+      } else {
+        unsigned Latency = Model.computeInstrLatency(Def->getInstr());
+        ReadyCycle = std::max(ReadyCycle, ReadyCycles[DefId] + Latency);
+      }
     }
     ReadyCycles[SU->NodeNum] = ReadyCycle;
     SumBubbles += ReadyCycle - CurrCycle;
@@ -1855,15 +1982,91 @@ evaluateSchedule(ScheduleT &&Order, const TargetSchedModel &Model,
 ScheduleMetrics
 GCNSchedStage::getScheduleMetrics(const std::vector<SUnit> &InputSchedule) {
   DenseMap<unsigned, unsigned> ReadyCycles;
-  return evaluateSchedule(make_pointer_range(InputSchedule),
-                          ST.getInstrInfo()->getSchedModel(), ReadyCycles);
+  return *evaluateSchedule(make_pointer_range(InputSchedule),
+                           ST.getInstrInfo()->getSchedModel(), ReadyCycles);
 }
 
 ScheduleMetrics
 GCNSchedStage::getScheduleMetrics(const GCNScheduleDAGMILive &DAG) {
   DenseMap<unsigned, unsigned> ReadyCycles;
-  return evaluateSchedule(getScheduledOrder(DAG),
-                          ST.getInstrInfo()->getSchedModel(), ReadyCycles);
+  return *evaluateSchedule(getScheduledOrder(DAG),
+                           ST.getInstrInfo()->getSchedModel(), ReadyCycles);
+}
+
+bool GCNSchedStage::losesLoopPrefetch() const {
+  // The DAG numbers SUnits in the original instruction order.
+  auto Input = to_vector<32>(make_pointer_range(std::as_const(DAG.SUnits)));
+  auto Candidate = to_vector<32>(make_filter_range(
+      getScheduledOrder(DAG), [](const SUnit *SU) { return SU != nullptr; }));
+
+  if (Input.size() != Candidate.size() || llvm::equal(Input, Candidate))
+    return false;
+
+  const TargetSchedModel &Model = ST.getInstrInfo()->getSchedModel();
+  DenseMap<unsigned, unsigned> BeforeCycles, AfterCycles;
+  auto Before =
+      evaluateSchedule(Input, Model, BeforeCycles, /*UseDepLatency=*/true);
+  auto After =
+      evaluateSchedule(Candidate, Model, AfterCycles, /*UseDepLatency=*/true);
+  if (!Before || !After)
+    return false;
+
+  bool SignificantLoss = false;
+  for (const SUnit *Load : Input) {
+    if (!isVectorLoad(*Load))
+      continue;
+    auto NextUses = getNextIterationUses(*Load, DAG, *DAG.LIS);
+    if (NextUses.empty())
+      continue;
+    unsigned Dst = Load->NodeNum;
+    auto Lead = [&](const ScheduleMetrics &Metrics,
+                    const DenseMap<unsigned, unsigned> &Cycles) {
+      unsigned FirstUse = Metrics.getLength();
+      for (const SUnit *Next : NextUses)
+        FirstUse = std::min(FirstUse, Cycles.lookup(Next->NodeNum));
+      return Metrics.getLength() + FirstUse - Cycles.lookup(Dst);
+    };
+    unsigned BeforeLead = Lead(*Before, BeforeCycles);
+    unsigned AfterLead = Lead(*After, AfterCycles);
+
+    unsigned BeforeDst = BeforeCycles.lookup(Dst);
+    unsigned AfterDst = AfterCycles.lookup(Dst);
+    SmallVector<const SUnit *, 16> Work;
+    BitVector Seen(Input.size());
+    auto AddDefs = [&](const SUnit &Node) {
+      for (const SDep &Dep : Node.Preds) {
+        if (!isLocalRegDependency(Dep))
+          continue;
+        const SUnit *Def = Dep.getSUnit();
+        if (!Seen.test(Def->NodeNum)) {
+          Seen.set(Def->NodeNum);
+          Work.push_back(Def);
+        }
+      }
+    };
+    AddDefs(*Load);
+    while (!Work.empty()) {
+      const SUnit *Def = Work.pop_back_val();
+      if (!isVectorLoad(*Def)) {
+        AddDefs(*Def);
+        continue;
+      }
+      unsigned Src = Def->NodeNum;
+      unsigned BeforeSrc = BeforeCycles.lookup(Src);
+      unsigned AfterSrc = AfterCycles.lookup(Src);
+      // Keep a trial schedule that improves another prefetch chain.
+      if (BeforeSrc > AfterSrc || BeforeDst > AfterDst ||
+          BeforeLead < AfterLead)
+        return false;
+      // Require a substantial loss of lookahead to override the existing
+      // acceptance. Use the target's own estimate for one load latency.
+      unsigned Latency = Model.computeInstrLatency(Def->getInstr());
+      SignificantLoss |= Latency && AfterSrc > BeforeSrc &&
+                         AfterDst >= BeforeDst + Latency &&
+                         BeforeLead >= AfterLead + Latency;
+    }
+  }
+  return SignificantLoss;
 }
 
 bool GCNSchedStage::shouldRevertScheduling(unsigned WavesAfter) {
