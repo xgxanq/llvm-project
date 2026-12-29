@@ -1,0 +1,46 @@
+# RUN: llc -mtriple=amdgpu9.50-amd-amdhsa -run-pass=post-mi-sched \
+# RUN:   -misched-postra-break-antideps=all -verify-machineinstrs %s -o - \
+# RUN:   | FileCheck %s
+
+# The same WAW is eligible only in the function with one computed wave.
+# CHECK-LABEL: name: one_wave
+# CHECK-DAG: $vgpr[[NEW:[1-9][0-9]+]] = V_MOV_B32_e32 2
+# CHECK-DAG: $vgpr8 = V_MOV_B32_e32 1
+# CHECK: BUNDLE {{.*}}$vgpr[[NEW]], implicit $exec
+# CHECK-NEXT: DS_WRITE_B32_gfx9 {{.*}}$vgpr[[NEW]],
+---
+name: one_wave
+tracksRegLiveness: true
+machineFunctionInfo:
+  occupancy: 1
+body: |
+  bb.0:
+    liveins: $vgpr0, $exec
+    dead renamable $vgpr8 = V_MOV_B32_e32 1, implicit $exec
+    renamable $vgpr8 = V_MOV_B32_e32 2, implicit $exec
+    BUNDLE implicit $vgpr0, implicit killed $vgpr8, implicit $exec {
+      DS_WRITE_B32_gfx9 renamable $vgpr0, killed renamable $vgpr8, 0, 0, implicit $exec :: (store (s32), addrspace 3)
+    }
+    S_ENDPGM 0
+...
+
+# CHECK-LABEL: name: two_waves
+# CHECK: $vgpr8 = V_MOV_B32_e32 1
+# CHECK: $vgpr8 = V_MOV_B32_e32 2
+# CHECK: BUNDLE {{.*}}$vgpr8, implicit $exec
+# CHECK-NEXT: DS_WRITE_B32_gfx9 {{.*}}$vgpr8,
+---
+name: two_waves
+tracksRegLiveness: true
+machineFunctionInfo:
+  occupancy: 2
+body: |
+  bb.0:
+    liveins: $vgpr0, $exec
+    dead renamable $vgpr8 = V_MOV_B32_e32 1, implicit $exec
+    renamable $vgpr8 = V_MOV_B32_e32 2, implicit $exec
+    BUNDLE implicit $vgpr0, implicit killed $vgpr8, implicit $exec {
+      DS_WRITE_B32_gfx9 renamable $vgpr0, killed renamable $vgpr8, 0, 0, implicit $exec :: (store (s32), addrspace 3)
+    }
+    S_ENDPGM 0
+...

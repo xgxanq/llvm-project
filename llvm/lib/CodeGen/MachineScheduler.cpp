@@ -1005,7 +1005,8 @@ LLVM_DUMP_METHOD void ReadyQueue::dump() const {
 // ===----------------------------------------------------------------------===/
 
 AntiDepState::AntiDepState(MachineSchedContext *C,
-                           TargetSubtargetInfo::AntiDepBreakMode AntiDepMode) {
+                           TargetSubtargetInfo::AntiDepBreakMode AntiDepMode,
+                           bool BreakOutputDeps) {
   if (AntiDepMode == TargetSubtargetInfo::ANTIDEP_NONE)
     return;
 
@@ -1016,8 +1017,8 @@ AntiDepState::AntiDepState(MachineSchedContext *C,
   if (AntiDepMode == TargetSubtargetInfo::ANTIDEP_ALL) {
     SmallVector<const TargetRegisterClass *, 4> CriticalPathRCs;
     C->MF->getSubtarget().getCriticalPathRCs(CriticalPathRCs);
-    Breaker.reset(createAggressiveAntiDepBreaker(*C->MF, *C->RegClassInfo,
-                                                 CriticalPathRCs));
+    Breaker.reset(createAggressiveAntiDepBreaker(
+        *C->MF, *C->RegClassInfo, CriticalPathRCs, BreakOutputDeps));
   } else {
     assert(AntiDepMode == TargetSubtargetInfo::ANTIDEP_CRITICAL &&
            "Unexpected anti-dependency break mode");

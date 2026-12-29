@@ -326,7 +326,8 @@ class LLVM_ABI AntiDepState {
 
 public:
   AntiDepState(MachineSchedContext *C,
-               TargetSubtargetInfo::AntiDepBreakMode AntiDepMode);
+               TargetSubtargetInfo::AntiDepBreakMode AntiDepMode,
+               bool BreakOutputDeps);
 
   void startBlock(MachineBasicBlock *MBB);
 
@@ -385,12 +386,15 @@ public:
   /// Construct a post-RA scheduler with the requested anti-dependency mode.
   ScheduleDAGMI(MachineSchedContext *C, std::unique_ptr<MachineSchedStrategy> S,
                 bool RemoveKillFlags,
-                TargetSubtargetInfo::AntiDepBreakMode AntiDepMode)
+                TargetSubtargetInfo::AntiDepBreakMode AntiDepMode,
+                bool BreakOutputDeps = false)
       : ScheduleDAGInstrs(*C->MF, C->MLI, RemoveKillFlags), AA(C->AA),
         LIS(C->LIS), MBFI(C->MBFI), SchedImpl(std::move(S)),
-        AntiDep(C, SchedImpl->doMBBSchedRegionsTopDown()
-                       ? TargetSubtargetInfo::ANTIDEP_NONE
-                       : AntiDepMode) {}
+        AntiDep(C,
+                SchedImpl->doMBBSchedRegionsTopDown()
+                    ? TargetSubtargetInfo::ANTIDEP_NONE
+                    : AntiDepMode,
+                BreakOutputDeps) {}
 
   // Provide a vtable anchor
   ~ScheduleDAGMI() override;

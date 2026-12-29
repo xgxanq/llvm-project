@@ -26,6 +26,7 @@
 
 namespace llvm {
 
+class LiveRegUnits;
 class MachineBasicBlock;
 class MachineFunction;
 class MachineInstr;
@@ -50,9 +51,6 @@ class LLVM_LIBRARY_VISIBILITY AggressiveAntiDepState {
     };
 
   private:
-    /// Number of non-virtual target registers (i.e. TRI->getNumRegs()).
-    const unsigned NumTargetRegs;
-
     /// Implements a disjoint-union data structure to
     /// form register groups. A node is represented by an index into
     /// the vector. A node can "point to" itself to indicate that it
@@ -95,12 +93,8 @@ class LLVM_LIBRARY_VISIBILITY AggressiveAntiDepState {
     // the index of the GroupNode representing the group.
     unsigned GetGroup(MCRegister Reg);
 
-    // Return a vector of the registers belonging to a group.
-    // If RegRefs is non-NULL then only included referenced registers.
-    void GetGroupRegs(
-        unsigned Group, std::vector<MCRegister> &Regs,
-        std::multimap<MCRegister, AggressiveAntiDepState::RegisterReference>
-            *RegRefs);
+    // Append the referenced registers belonging to a group in register order.
+    void GetGroupRegs(unsigned Group, std::vector<MCRegister> &Regs);
 
     // Union Reg1's and Reg2's groups to form a new group.
     // Return the index of the GroupNode representing the group.
@@ -122,6 +116,7 @@ class LLVM_LIBRARY_VISIBILITY AggressiveAntiDepState {
     const TargetInstrInfo *TII;
     const TargetRegisterInfo *TRI;
     const RegisterClassInfo &RegClassInfo;
+    const bool BreakOutputDeps;
 
     /// The set of registers that should only be
     /// renamed if they are on the critical path.
@@ -131,9 +126,10 @@ class LLVM_LIBRARY_VISIBILITY AggressiveAntiDepState {
     AggressiveAntiDepState *State = nullptr;
 
   public:
-    AggressiveAntiDepBreaker(MachineFunction &MFi,
-                          const RegisterClassInfo &RCI,
-                          TargetSubtargetInfo::RegClassVector& CriticalPathRCs);
+    AggressiveAntiDepBreaker(
+        MachineFunction &MFi, const RegisterClassInfo &RCI,
+        TargetSubtargetInfo::RegClassVector &CriticalPathRCs,
+        bool BreakOutputDeps);
     AggressiveAntiDepBreaker &
     operator=(const AggressiveAntiDepBreaker &other) = delete;
     AggressiveAntiDepBreaker(const AggressiveAntiDepBreaker &other) = delete;
@@ -174,14 +170,24 @@ class LLVM_LIBRARY_VISIBILITY AggressiveAntiDepState {
                        const char *header = nullptr,
                        const char *footer = nullptr);
 
+    void RecordRegReference(MachineInstr &MI, unsigned OpIdx);
     void PrescanInstruction(MachineInstr &MI, unsigned Count,
                             const std::set<MCRegister> &PassthruRegs);
     void ScanInstruction(MachineInstr &MI, unsigned Count);
     BitVector GetRenameRegisters(MCRegister Reg);
+    MachineInstr *findOutputRenameStart(MCRegister Reg,
+                                        MachineBasicBlock::iterator I,
+                                        MachineBasicBlock::iterator Begin,
+                                        MCRegister &SuperReg);
+    bool checkOutputRename(MCRegister SuperReg, MachineOperand &Def,
+                           MachineBasicBlock::iterator Begin,
+                           MachineBasicBlock::iterator End,
+                           LiveRegUnits &Occupied);
     bool FindSuitableFreeRegisters(MCRegister SuperReg,
                                    unsigned AntiDepGroupIndex,
                                    RenameOrderType &RenameOrder,
-                                   std::map<MCRegister, MCRegister> &RenameMap);
+                                   std::map<MCRegister, MCRegister> &RenameMap,
+                                   const LiveRegUnits *Occupied = nullptr);
   };
 
 } // end namespace llvm

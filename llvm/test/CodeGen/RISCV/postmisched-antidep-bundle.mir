@@ -1,0 +1,76 @@
+# RUN: llc -mtriple=riscv64 -mcpu=sifive-u74 -run-pass=post-mi-sched \
+# RUN:   -misched-postra-break-antideps=all -verify-machineinstrs -o - %s \
+# RUN:   | FileCheck %s
+
+# Reusing the load address register for the store address creates a WAR.
+# Rename the second ADDI, the bundle's live-in and both stores together.
+# CHECK-LABEL: name: bundled_store_address
+# CHECK: $x15 = ADDI {{.*}}$x10, 24
+# CHECK: BUNDLE implicit{{( killed)?}} $x15,
+# CHECK-NEXT:   SD {{.*}} $x15, 0
+# CHECK-NEXT:   SD {{.*}} $x15, 8
+
+---
+name: bundled_store_address
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $x10
+
+    renamable $x11 = ADDI renamable $x10, 8
+    renamable $x12 = LD killed renamable $x11, 0 :: (load (s64))
+    renamable $x11 = ADDI killed renamable $x10, 24
+    BUNDLE implicit killed $x11, implicit killed $x12 {
+      SD renamable $x12, renamable $x11, 0 :: (store (s64), addrspace 0)
+      SD killed renamable $x12, killed renamable $x11, 8 :: (store (s64), addrspace 0)
+    }
+    PseudoRET
+...
+
+# A bundle definition can be renamed along with its internal and external
+# uses. The internal use must still read the value defined inside the bundle.
+# CHECK-LABEL: name: bundled_definition
+# CHECK: BUNDLE implicit-def $x15, implicit-def $x13,
+# CHECK-NEXT:   $x15 = ADDI {{.*}}$x10, 24
+# CHECK-NEXT:   renamable $x13 = ADDI internal $x15, 1
+# CHECK: SD {{.*}} $x15, 0
+---
+name: bundled_definition
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $x10
+
+    renamable $x11 = ADDI renamable $x10, 8
+    renamable $x12 = LD killed renamable $x11, 0 :: (load (s64))
+    BUNDLE implicit-def $x11, implicit-def $x13, implicit killed $x10 {
+      renamable $x11 = ADDI killed renamable $x10, 24
+      renamable $x13 = ADDI internal renamable $x11, 1
+    }
+    SD killed renamable $x12, killed renamable $x11, 0 :: (store (s64))
+    SD killed renamable $x13, $x0, 32 :: (store (s64))
+    PseudoRET
+...
+
+# A fixed member operand keeps the whole value in its original register.
+# CHECK-LABEL: name: bundled_fixed_address
+# CHECK: renamable $x11 = ADDI {{.*}}$x10, 24
+# CHECK: BUNDLE implicit{{( killed)?}} $x11,
+# CHECK-NEXT:   SD {{.*}} $x11, 0
+# CHECK-NEXT:   SD {{.*}} $x11, 8
+---
+name: bundled_fixed_address
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $x10
+
+    renamable $x11 = ADDI renamable $x10, 8
+    renamable $x12 = LD killed renamable $x11, 0 :: (load (s64))
+    renamable $x11 = ADDI killed renamable $x10, 24
+    BUNDLE implicit killed $x11, implicit killed $x12 {
+      SD renamable $x12, $x11, 0 :: (store (s64), addrspace 0)
+      SD killed renamable $x12, killed renamable $x11, 8 :: (store (s64), addrspace 0)
+    }
+    PseudoRET
+...

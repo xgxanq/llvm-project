@@ -390,6 +390,15 @@ public:
 // GCNSchedStrategy applies multiple scheduling stages to a function.
 class GCNSchedStage {
 protected:
+  struct BankedPressure {
+    unsigned Arch = 0;
+    unsigned Acc = 0;
+    unsigned Unified = 0;
+
+    void update(const GCNRegPressure &RP, unsigned ArchLimit,
+                unsigned AccLimit);
+  };
+
   GCNScheduleDAGMILive &DAG;
 
   GCNSchedStrategy &S;
@@ -413,6 +422,7 @@ protected:
 
   // RP before scheduling the current region.
   GCNRegPressure PressureBefore;
+  BankedPressure BankedPressureBefore;
 
   // RP after scheduling the current region.
   GCNRegPressure PressureAfter;
@@ -420,6 +430,10 @@ protected:
   std::vector<std::unique_ptr<ScheduleDAGMutation>> SavedMutations;
 
   GCNSchedStage(GCNSchedStageID StageID, GCNScheduleDAGMILive &DAG);
+
+  bool checkPrefetchTiming() const;
+  bool losesLoopPrefetch(const BankedPressure &After, unsigned ArchLimit,
+                         unsigned AccLimit) const;
 
 public:
   // Initialize state for a scheduling stage. Returns false if the current stage

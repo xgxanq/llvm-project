@@ -1,0 +1,115 @@
+# RUN: llc -mtriple=amdgpu9.50-amd-amdhsa -run-pass=post-mi-sched \
+# RUN:   -misched-postra-break-antideps=all -verify-machineinstrs %s -o - \
+# RUN:   | FileCheck %s
+# RUN: llc -mtriple=amdgpu9.50-amd-amdhsa -run-pass=post-mi-sched \
+# RUN:   -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=NO-WAW
+# RUN: llc -mtriple=amdgpu9.50-amd-amdhsa -run-pass=post-RA-sched \
+# RUN:   -post-RA-scheduler -break-anti-dependencies=all -verify-machineinstrs %s \
+# RUN:   -o - | FileCheck %s --check-prefix=NO-WAW
+
+# A WAW on vgpr9 requires renaming both halves of the pair read by the store.
+# CHECK-LABEL: name: pure_waw_pair
+# CHECK-DAG: $vgpr9 = V_MOV_B32_e32 1
+# CHECK-DAG: $vgpr[[LO:[1-9][0-9]+]] = V_MOV_B32_e32 2
+# CHECK-DAG: $vgpr[[HI:[1-9][0-9]+]] = V_MOV_B32_e32 3
+# CHECK: BUNDLE {{.*}}$vgpr[[LO]]_vgpr[[HI]],
+# CHECK-NEXT: DS_WRITE_B64_gfx9 {{.*}}$vgpr[[LO]]_vgpr[[HI]],
+# NO-WAW-LABEL: name: pure_waw_pair
+# NO-WAW-DAG: $vgpr8 = V_MOV_B32_e32 2
+# NO-WAW-DAG: $vgpr9 = V_MOV_B32_e32 3
+# NO-WAW: BUNDLE {{.*}}$vgpr8_vgpr9,
+# NO-WAW-NEXT: DS_WRITE_B64_gfx9 {{.*}}$vgpr8_vgpr9,
+---
+name: pure_waw_pair
+tracksRegLiveness: true
+machineFunctionInfo:
+  occupancy: 1
+body: |
+  bb.0:
+    liveins: $vgpr0, $exec
+    dead renamable $vgpr9 = V_MOV_B32_e32 1, implicit $exec
+    renamable $vgpr8 = V_MOV_B32_e32 2, implicit $exec
+    renamable $vgpr9 = V_MOV_B32_e32 3, implicit $exec
+    BUNDLE implicit $vgpr0, implicit killed $vgpr8_vgpr9, implicit $exec {
+      DS_WRITE_B64_gfx9 renamable $vgpr0, killed renamable $vgpr8_vgpr9, 0, 0, implicit $exec :: (store (s64), addrspace 3)
+    }
+    S_ENDPGM 0
+...
+
+# The later definition reads the earlier value.
+# CHECK-LABEL: name: waw_and_raw
+# CHECK: $vgpr8 = V_MOV_B32_e32 1
+# CHECK-NEXT: {{.*}}$vgpr8 = V_MOV_B32_e32 {{.*}}$vgpr8,
+# CHECK: BUNDLE {{.*}}$vgpr8,
+# CHECK-NEXT: DS_WRITE_B32_gfx9 {{.*}}$vgpr8,
+---
+name: waw_and_raw
+tracksRegLiveness: true
+machineFunctionInfo:
+  occupancy: 1
+body: |
+  bb.0:
+    liveins: $vgpr0, $exec
+    renamable $vgpr8 = V_MOV_B32_e32 1, implicit $exec
+    renamable $vgpr8 = V_MOV_B32_e32 killed renamable $vgpr8, implicit $exec
+    BUNDLE implicit $vgpr0, implicit killed $vgpr8, implicit $exec {
+      DS_WRITE_B32_gfx9 renamable $vgpr0, killed renamable $vgpr8, 0, 0, implicit $exec :: (store (s32), addrspace 3)
+    }
+    S_ENDPGM 0
+...
+
+# The low half of the pair is live into the block.
+# CHECK-LABEL: name: incomplete_pair
+# CHECK: $vgpr9 = V_MOV_B32_e32 3
+# CHECK: BUNDLE {{.*}}$vgpr8_vgpr9,
+# CHECK-NEXT: DS_WRITE_B64_gfx9 {{.*}}$vgpr8_vgpr9,
+---
+name: incomplete_pair
+tracksRegLiveness: true
+machineFunctionInfo:
+  occupancy: 1
+body: |
+  bb.0:
+    liveins: $vgpr0, $vgpr8, $exec
+    dead renamable $vgpr9 = V_MOV_B32_e32 1, implicit $exec
+    renamable $vgpr9 = V_MOV_B32_e32 3, implicit $exec
+    BUNDLE implicit $vgpr0, implicit killed $vgpr8_vgpr9, implicit $exec {
+      DS_WRITE_B64_gfx9 renamable $vgpr0, killed renamable $vgpr8_vgpr9, 0, 0, implicit $exec :: (store (s64), addrspace 3)
+    }
+    S_ENDPGM 0
+...
+
+# The later tuple is renamed first. Breaking the WAR on vgpr10 must preserve
+# the value read by the MAD from the buffer load.
+# CHECK-LABEL: name: waw_then_war
+# CHECK-DAG: $vgpr[[INDEX:[0-9]+]] = BUFFER_LOAD_DWORD_OFFEN
+# CHECK-DAG: $vgpr10_vgpr11, dead $sgpr0_sgpr1 = V_MAD_U64_U32_e64 {{(killed )?}}$vgpr[[INDEX]],
+# CHECK-DAG: $vgpr[[Q0:[1-9][0-9]+]] = V_MOV_B32_e32 2
+# CHECK-DAG: $vgpr[[Q1:[0-9]+]] = V_MOV_B32_e32 3
+# CHECK-DAG: $vgpr[[Q2:[0-9]+]] = V_MOV_B32_e32 4
+# CHECK-DAG: $vgpr[[Q3:[0-9]+]] = V_MOV_B32_e32 5
+# CHECK: BUNDLE {{.*}}$vgpr[[Q0]]_vgpr[[Q1]]_vgpr[[Q2]]_vgpr[[Q3]],
+# CHECK-NEXT: DS_WRITE_B128_gfx9 {{.*}}$vgpr[[Q0]]_vgpr[[Q1]]_vgpr[[Q2]]_vgpr[[Q3]],
+---
+name: waw_then_war
+tracksRegLiveness: true
+machineFunctionInfo:
+  occupancy: 1
+body: |
+  bb.0:
+    liveins: $vgpr0, $vgpr2_vgpr3, $sgpr4_sgpr5_sgpr6_sgpr7, $sgpr8, $exec
+    renamable $vgpr10 = V_MOV_B32_e32 1, implicit $exec
+    DS_WRITE_B32_gfx9 renamable $vgpr0, killed renamable $vgpr10, 0, 0, implicit $exec :: (store (s32), addrspace 3)
+    renamable $vgpr10 = BUFFER_LOAD_DWORD_OFFEN renamable $vgpr0, renamable $sgpr4_sgpr5_sgpr6_sgpr7, 0, 0, 0, 0, implicit $exec :: (load (s32), addrspace 8)
+    dead renamable $vgpr8_vgpr9, dead $sgpr0_sgpr1 = V_MAD_U64_U32_e64 $vgpr0, $sgpr8, $vgpr2_vgpr3, 0, implicit $exec
+    renamable $vgpr10_vgpr11, dead $sgpr0_sgpr1 = V_MAD_U64_U32_e64 killed $vgpr10, $sgpr8, $vgpr2_vgpr3, 0, implicit $exec
+    DS_WRITE_B32_gfx9 renamable $vgpr0, killed renamable $vgpr10, 4, 0, implicit $exec :: (store (s32) into unknown-address + 4, addrspace 3)
+    renamable $vgpr8 = V_MOV_B32_e32 2, implicit $exec
+    renamable $vgpr9 = V_MOV_B32_e32 3, implicit $exec
+    renamable $vgpr10 = V_MOV_B32_e32 4, implicit $exec
+    renamable $vgpr11 = V_MOV_B32_e32 5, implicit $exec
+    BUNDLE implicit killed $vgpr0, implicit killed $vgpr8_vgpr9_vgpr10_vgpr11, implicit $exec {
+      DS_WRITE_B128_gfx9 killed renamable $vgpr0, killed renamable $vgpr8_vgpr9_vgpr10_vgpr11, 16, 0, implicit $exec :: (store (s128) into unknown-address + 16, addrspace 3)
+    }
+    S_ENDPGM 0
+...

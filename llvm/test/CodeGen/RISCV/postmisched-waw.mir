@@ -1,0 +1,85 @@
+# RUN: llc -mtriple=riscv32 -mattr=+zilsd -enable-post-misched \
+# RUN:   -run-pass=post-mi-sched -misched-postra-break-antideps=all \
+# RUN:   -verify-machineinstrs -o - %s | FileCheck %s
+
+# RISC-V all mode limits renaming to WAR dependencies.
+# CHECK-LABEL: name: pure_waw
+# CHECK-DAG: $x12 = ADDI {{.*}}$x10, 8
+# CHECK-DAG: $x12 = ADDI {{.*}}$x10, 24
+# CHECK: BUNDLE implicit{{( killed)?}} $x12,
+# CHECK-NEXT: SW {{.*}}$x12, 0
+# CHECK-NEXT: SW {{.*}}$x12, 4
+---
+name: pure_waw
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $x10, $x11
+    dead renamable $x12 = ADDI renamable $x10, 8
+    renamable $x12 = ADDI killed renamable $x10, 24
+    BUNDLE implicit killed $x12, implicit killed $x11 {
+      SW renamable $x11, renamable $x12, 0 :: (store (s32))
+      SW killed renamable $x11, killed renamable $x12, 4 :: (store (s32))
+    }
+    PseudoRET
+...
+
+# The store uses the original register pair.
+# CHECK-LABEL: name: pure_waw_pair
+# CHECK-DAG: $x13 = ADDI {{.*}}$x10, 8
+# CHECK-DAG: $x12 = ADDI {{.*}}$x10, 24
+# CHECK-DAG: $x13 = ADDI {{.*}}$x11, 32
+# CHECK: BUNDLE implicit{{( killed)?}} $x12_x13,
+# CHECK-NEXT: SD_RV32 {{.*}}$x12_x13,
+---
+name: pure_waw_pair
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $x10, $x11
+    dead renamable $x13 = ADDI renamable $x10, 8
+    renamable $x12 = ADDI killed renamable $x10, 24
+    renamable $x13 = ADDI renamable $x11, 32
+    BUNDLE implicit killed $x12_x13, implicit killed $x11 {
+      SD_RV32 killed renamable $x12_x13, killed renamable $x11, 0 :: (store (s64))
+    }
+    PseudoRET
+...
+
+# The dependency on the earlier value prevents this rename.
+# CHECK-LABEL: name: waw_and_raw
+# CHECK: $x12 = ADDI {{.*}}$x10, 8
+# CHECK: $x12 = ADDI {{.*}}$x12, 24
+# CHECK: BUNDLE implicit{{( killed)?}} $x12,
+---
+name: waw_and_raw
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $x10, $x11
+    renamable $x12 = ADDI killed renamable $x10, 8
+    renamable $x12 = ADDI killed renamable $x12, 24
+    BUNDLE implicit killed $x12, implicit killed $x11 {
+      SW killed renamable $x11, killed renamable $x12, 0 :: (store (s32))
+    }
+    PseudoRET
+...
+
+# One half of the pair is live into the block.
+# CHECK-LABEL: name: incomplete_pair
+# CHECK: $x13 = ADDI {{.*}}$x11, 32
+# CHECK: BUNDLE implicit{{( killed)?}} $x12_x13,
+# CHECK-NEXT: SD_RV32 {{.*}}$x12_x13,
+---
+name: incomplete_pair
+tracksRegLiveness: true
+body: |
+  bb.0:
+    liveins: $x10, $x11, $x12
+    dead renamable $x13 = ADDI killed renamable $x10, 8
+    renamable $x13 = ADDI renamable $x11, 32
+    BUNDLE implicit killed $x12_x13, implicit killed $x11 {
+      SD_RV32 killed renamable $x12_x13, killed renamable $x11, 0 :: (store (s64))
+    }
+    PseudoRET
+...

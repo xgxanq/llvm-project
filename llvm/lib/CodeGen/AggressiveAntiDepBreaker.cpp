@@ -16,12 +16,16 @@
 #include "AggressiveAntiDepBreaker.h"
 #include "CodeGenOptions.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/iterator_range.h"
 #include "llvm/CodeGen/LiveRegUnits.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstr.h"
+#include "llvm/CodeGen/MachineInstrBundle.h"
 #include "llvm/CodeGen/MachineOperand.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/RegisterClassInfo.h"
@@ -41,11 +45,10 @@ using namespace llvm;
 
 AggressiveAntiDepState::AggressiveAntiDepState(const unsigned TargetRegs,
                                                MachineBasicBlock *BB)
-    : NumTargetRegs(TargetRegs), GroupNodes(TargetRegs, 0),
-      GroupNodeIndices(TargetRegs, 0), KillIndices(TargetRegs, 0),
-      DefIndices(TargetRegs, 0) {
+    : GroupNodes(TargetRegs, 0), GroupNodeIndices(TargetRegs, 0),
+      KillIndices(TargetRegs, 0), DefIndices(TargetRegs, 0) {
   const unsigned BBSize = BB->size();
-  for (unsigned i = 0; i < NumTargetRegs; ++i) {
+  for (unsigned i = 0; i < TargetRegs; ++i) {
     // Initialize all registers to be in their own group. Initially we
     // assign the register to the same-indexed GroupNode.
     GroupNodeIndices[i] = i;
@@ -63,13 +66,13 @@ unsigned AggressiveAntiDepState::GetGroup(MCRegister Reg) {
   return Node;
 }
 
-void AggressiveAntiDepState::GetGroupRegs(
-    unsigned Group, std::vector<MCRegister> &Regs,
-    std::multimap<MCRegister, AggressiveAntiDepState::RegisterReference>
-        *RegRefs) {
-  for (unsigned Reg = 0; Reg != NumTargetRegs; ++Reg) {
-    if ((GetGroup(Reg) == Group) && (RegRefs->count(Reg) > 0))
+void AggressiveAntiDepState::GetGroupRegs(unsigned Group,
+                                          std::vector<MCRegister> &Regs) {
+  for (auto I = RegRefs.begin(), E = RegRefs.end(); I != E;) {
+    MCRegister Reg = I->first;
+    if (GetGroup(Reg) == Group)
       Regs.push_back(Reg);
+    I = RegRefs.upper_bound(Reg);
   }
 }
 
@@ -106,9 +109,10 @@ bool AggressiveAntiDepState::IsLive(MCRegister Reg) {
 
 AggressiveAntiDepBreaker::AggressiveAntiDepBreaker(
     MachineFunction &MFi, const RegisterClassInfo &RCI,
-    TargetSubtargetInfo::RegClassVector &CriticalPathRCs)
+    TargetSubtargetInfo::RegClassVector &CriticalPathRCs, bool BreakOutputDeps)
     : MF(MFi), MRI(MF.getRegInfo()), TII(MF.getSubtarget().getInstrInfo()),
-      TRI(MF.getSubtarget().getRegisterInfo()), RegClassInfo(RCI) {
+      TRI(MF.getSubtarget().getRegisterInfo()), RegClassInfo(RCI),
+      BreakOutputDeps(BreakOutputDeps) {
   /* Collect a bitset of all registers that are only broken if they
      are on the critical path. */
   for (const TargetRegisterClass *RC : CriticalPathRCs) {
@@ -319,12 +323,71 @@ void AggressiveAntiDepBreaker::HandleLastUse(MCRegister Reg, unsigned KillIdx,
   LLVM_DEBUG(if (!header && footer) dbgs() << footer);
 }
 
+void AggressiveAntiDepBreaker::RecordRegReference(MachineInstr &MI,
+                                                  unsigned OpIdx) {
+  MachineOperand &MO = MI.getOperand(OpIdx);
+  Register Reg = MO.getReg();
+  auto &RegRefs = State->GetRegRefs();
+  const TargetRegisterClass *RC = nullptr;
+  if (OpIdx < MI.getDesc().getNumOperands())
+    RC = TII->getRegClass(MI.getDesc(), OpIdx);
+  RegRefs.emplace(Reg.asMCReg(),
+                  AggressiveAntiDepState::RegisterReference{&MO, RC});
+  if (!MI.isBundle())
+    return;
+
+  // The header describes liveness across the bundle. Record member operands
+  // in the same range only when they all refer to the same value. This is
+  // either a live-in or a single def with optional internal reads.
+  SmallVector<AggressiveAntiDepState::RegisterReference, 4> Members;
+  bool IsBundleDef = MO.isDef();
+  const MachineInstr *DefMI = nullptr;
+  for (MIBundleOperands Op(MI); Op.isValid(); ++Op) {
+    if (!Op->isReg() || !Op->getReg() || &*Op == &MO ||
+        !TRI->regsOverlap(Reg, Op->getReg()))
+      continue;
+
+    MachineInstr &Member = *Op->getParent();
+    bool IsSameValue;
+    if (Op->isDef())
+      IsSameValue = IsBundleDef && !DefMI;
+    else if (IsBundleDef)
+      IsSameValue = Op->isInternalRead() && DefMI && DefMI != &Member;
+    else
+      IsSameValue = !Op->isInternalRead();
+    if (&Member == &MI || Op->getReg() != Reg || Op->getSubReg() ||
+        Op->isImplicit() || !Op->isRenamable() || Op->isUndef() ||
+        Op->isTied() || Member.isCall() || Member.isInlineAsm() ||
+        TII->isPredicated(Member) || !IsSameValue) {
+      State->UnionGroups(Reg, 0);
+      return;
+    }
+
+    unsigned MemberOpIdx = Op.getOperandNo();
+    const TargetRegisterClass *MemberRC =
+        MemberOpIdx < Member.getDesc().getNumOperands()
+            ? TII->getRegClass(Member.getDesc(), MemberOpIdx)
+            : nullptr;
+    if (!MemberRC) {
+      State->UnionGroups(Reg, 0);
+      return;
+    }
+    if (Op->isDef())
+      DefMI = &Member;
+    Members.push_back({&*Op, MemberRC});
+  }
+  if (Members.empty() || (DefMI != nullptr) != IsBundleDef) {
+    State->UnionGroups(Reg, 0);
+    return;
+  }
+  for (const auto &Member : Members)
+    RegRefs.emplace(Reg.asMCReg(), Member);
+}
+
 void AggressiveAntiDepBreaker::PrescanInstruction(
     MachineInstr &MI, unsigned Count,
     const std::set<MCRegister> &PassthruRegs) {
   std::vector<unsigned> &DefIndices = State->GetDefIndices();
-  std::multimap<MCRegister, AggressiveAntiDepState::RegisterReference>
-      &RegRefs = State->GetRegRefs();
 
   // Handle dead defs by simulating a last-use of the register just
   // after the def. A dead def can occur because the def is truly
@@ -373,11 +436,7 @@ void AggressiveAntiDepBreaker::PrescanInstruction(
     }
 
     // Note register reference...
-    const TargetRegisterClass *RC = nullptr;
-    if (i < MI.getDesc().getNumOperands())
-      RC = TII->getRegClass(MI.getDesc(), i);
-    AggressiveAntiDepState::RegisterReference RR = { &MO, RC };
-    RegRefs.emplace(Reg.asMCReg(), RR);
+    RecordRegReference(MI, i);
   }
 
   LLVM_DEBUG(dbgs() << '\n');
@@ -411,8 +470,6 @@ void AggressiveAntiDepBreaker::PrescanInstruction(
 void AggressiveAntiDepBreaker::ScanInstruction(MachineInstr &MI,
                                                unsigned Count) {
   LLVM_DEBUG(dbgs() << "\tUse Groups:");
-  std::multimap<MCRegister, AggressiveAntiDepState::RegisterReference>
-      &RegRefs = State->GetRegRefs();
 
   // If MI's uses have special allocation requirement, don't allow
   // any use registers to be changed. Also assume all registers
@@ -457,11 +514,7 @@ void AggressiveAntiDepBreaker::ScanInstruction(MachineInstr &MI,
     }
 
     // Note register reference...
-    const TargetRegisterClass *RC = nullptr;
-    if (i < MI.getDesc().getNumOperands())
-      RC = TII->getRegClass(MI.getDesc(), i);
-    AggressiveAntiDepState::RegisterReference RR = { &MO, RC };
-    RegRefs.emplace(Reg.asMCReg(), RR);
+    RecordRegReference(MI, i);
   }
 
   LLVM_DEBUG(dbgs() << '\n');
@@ -516,9 +569,154 @@ BitVector AggressiveAntiDepBreaker::GetRenameRegisters(MCRegister Reg) {
   return BV;
 }
 
+// Each unit of a grouped value must have exactly one reaching definition.
+static bool collectDefUnits(MCRegister Reg, BitVector &Missing,
+                            const TargetRegisterInfo &TRI) {
+  for (MCRegUnit Unit : TRI.regunits(Reg))
+    if (!Missing.test(static_cast<unsigned>(Unit)))
+      return false;
+  for (MCRegUnit Unit : TRI.regunits(Reg))
+    Missing.reset(static_cast<unsigned>(Unit));
+  return true;
+}
+
+MachineInstr *AggressiveAntiDepBreaker::findOutputRenameStart(
+    MCRegister Reg, MachineBasicBlock::iterator I,
+    MachineBasicBlock::iterator Begin, MCRegister &SuperReg) {
+  unsigned Group = State->GetGroup(Reg);
+  if (!Group)
+    return nullptr;
+
+  auto &RegRefs = State->GetRegRefs();
+  std::vector<MCRegister> Regs;
+  State->GetGroupRegs(Group, Regs);
+  SuperReg = Reg;
+  for (MCRegister R : Regs)
+    if (TRI->isSubRegisterEq(R, SuperReg))
+      SuperReg = R;
+
+  LiveRegUnits SuperUnits(*TRI);
+  SuperUnits.addReg(SuperReg);
+  BitVector Missing = SuperUnits.getBitVector();
+  for (MCRegister R : Regs) {
+    if (!TRI->isSubRegisterEq(SuperReg, R))
+      return nullptr;
+    for (const auto &Ref : make_range(RegRefs.equal_range(R)))
+      if (Ref.second.Operand->isDef() && !collectDefUnits(R, Missing, *TRI))
+        return nullptr;
+  }
+
+  // The reverse walk may still be missing definitions of other components
+  // read by the same operand.
+  while (Missing.any() && I != Begin) {
+    MachineInstr &MI = *--I;
+    for (const MachineOperand &Op : const_mi_bundle_ops(MI)) {
+      if (!Op.isReg() || !Op.isDef() || !Op.getReg().isPhysical() ||
+          !TRI->regsOverlap(SuperReg, Op.getReg()))
+        continue;
+      if (MI.isBundled() || !collectDefUnits(Op.getReg(), Missing, *TRI))
+        return nullptr;
+    }
+  }
+  return Missing.none() ? &*I : nullptr;
+}
+
+bool AggressiveAntiDepBreaker::checkOutputRename(
+    MCRegister SuperReg, MachineOperand &Def, MachineBasicBlock::iterator Begin,
+    MachineBasicBlock::iterator End, LiveRegUnits &Occupied) {
+  unsigned Group = State->GetGroup(SuperReg);
+  if (!Group || State->GetGroup(Def.getReg()) != Group)
+    return false;
+
+  auto &RegRefs = State->GetRegRefs();
+  std::vector<MCRegister> Regs;
+  State->GetGroupRegs(Group, Regs);
+  SmallPtrSet<const MachineOperand *, 16> Refs;
+  for (MCRegister R : Regs)
+    for (const auto &Ref : make_range(RegRefs.equal_range(R)))
+      Refs.insert(Ref.second.Operand);
+  if (!Refs.contains(&Def))
+    return false;
+
+  // Account for values live beyond the last rewritten use. When a definition
+  // is conditional, do not use it to kill a potentially live value.
+  MachineBasicBlock &MBB = *Begin->getParent();
+  LiveRegUnits Live(*TRI);
+  Live.addLiveOuts(MBB);
+  auto StepBack = [&](MachineInstr &MI) {
+    bool ConditionalDef = false;
+    for (const MachineOperand &Op : const_mi_bundle_ops(MI)) {
+      if (!Op.isReg() || !Op.getReg().isPhysical())
+        continue;
+      if (Op.getParent()->isDebugInstr())
+        Live.addReg(Op.getReg());
+      else if (Op.isDef() && TII->isPredicated(*Op.getParent()))
+        ConditionalDef = true;
+    }
+    if (ConditionalDef || MI.isKill() || (MI.isBundled() && !MI.isBundle()))
+      Live.accumulate(MI);
+    else if (!MI.isDebugInstr())
+      Live.stepBackward(MI);
+  };
+  for (auto I = MBB.end(); I != End;)
+    StepBack(*--I);
+
+  LiveRegUnits SuperUnits(*TRI);
+  SuperUnits.addReg(SuperReg);
+  BitVector Missing = SuperUnits.getBitVector();
+  bool InRange = false;
+  for (auto I = End; I != Begin;) {
+    MachineInstr &MI = *--I;
+    auto Ops = const_mi_bundle_ops(MI);
+    if (!InRange) {
+      if (none_of(Ops, [&](const MachineOperand &Op) {
+            return Refs.contains(&Op);
+          })) {
+        StepBack(MI);
+        continue;
+      }
+      if (!Live.available(SuperReg))
+        return false;
+      Occupied = Live;
+      InRange = true;
+    }
+
+    if (MI.isBundled() && !MI.isBundle())
+      return false;
+    Occupied.accumulate(MI);
+    for (const MachineOperand &Op : Ops) {
+      if (Op.isRegMask())
+        return false;
+      if (!Op.isReg() || !Op.getReg().isPhysical())
+        continue;
+      const MachineInstr &Parent = *Op.getParent();
+      if (Parent.isDebugInstr())
+        Occupied.addReg(Op.getReg());
+      if (!TRI->regsOverlap(SuperReg, Op.getReg()))
+        continue;
+      if (!Refs.erase(&Op) || !TRI->isSubRegisterEq(SuperReg, Op.getReg()) ||
+          Op.getSubReg() || Op.isUndef() || Op.isTied() ||
+          Parent.isDebugInstr() || Parent.isCall() || Parent.isInlineAsm() ||
+          TII->isPredicated(Parent) ||
+          (!Parent.isBundle() && (Op.isImplicit() || !Op.isRenamable())))
+        return false;
+      if (Op.isDef()) {
+        if (MI.isBundled() || !collectDefUnits(Op.getReg(), Missing, *TRI))
+          return false;
+      } else if (!all_of(TRI->regunits(Op.getReg()), [&](MCRegUnit Unit) {
+                   return Missing.test(static_cast<unsigned>(Unit));
+                 })) {
+        return false;
+      }
+    }
+  }
+  return Refs.empty() && Missing.none();
+}
+
 bool AggressiveAntiDepBreaker::FindSuitableFreeRegisters(
     MCRegister SuperReg, unsigned AntiDepGroupIndex,
-    RenameOrderType &RenameOrder, std::map<MCRegister, MCRegister> &RenameMap) {
+    RenameOrderType &RenameOrder, std::map<MCRegister, MCRegister> &RenameMap,
+    const LiveRegUnits *Occupied) {
   std::vector<unsigned> &KillIndices = State->GetKillIndices();
   std::vector<unsigned> &DefIndices = State->GetDefIndices();
   std::multimap<MCRegister, AggressiveAntiDepState::RegisterReference>
@@ -528,7 +726,7 @@ bool AggressiveAntiDepBreaker::FindSuitableFreeRegisters(
   // AntiDepReg. These all need to be renamed together if we are to
   // break the anti-dependence.
   std::vector<MCRegister> Regs;
-  State->GetGroupRegs(AntiDepGroupIndex, Regs, &RegRefs);
+  State->GetGroupRegs(AntiDepGroupIndex, Regs);
   assert(!Regs.empty() && "Empty register group!");
   if (Regs.empty())
     return false;
@@ -538,7 +736,20 @@ bool AggressiveAntiDepBreaker::FindSuitableFreeRegisters(
   LLVM_DEBUG(dbgs() << "\tRename Candidates for Group g" << AntiDepGroupIndex
                     << ":\n");
   std::map<MCRegister, BitVector> RenameRegisterMap;
+  std::map<MCRegister, LiveRegUnits> BundleRegUnits;
   for (MCRegister Reg : Regs) {
+    for (const auto &Ref : make_range(RegRefs.equal_range(Reg))) {
+      const MachineInstr &MI = *Ref.second.Operand->getParent();
+      if (MI.isBundle()) {
+        // Renaming must also preserve liveness within the bundle, including
+        // values that never cross its boundary.
+        BundleRegUnits.try_emplace(Reg, *TRI).first->second.accumulate(MI);
+      } else if (MI.isBundledWithSucc() && !MI.isBundledWithPred()) {
+        // This bundle has no finalized register summary.
+        return false;
+      }
+    }
+
     // If Reg has any references, then collect possible rename regs
     if (RegRefs.count(Reg) > 0) {
       LLVM_DEBUG(dbgs() << "\t\t" << printReg(Reg, TRI) << ":");
@@ -612,6 +823,8 @@ bool AggressiveAntiDepBreaker::FindSuitableFreeRegisters(
     if (!MRI.isAllocatable(NewSuperReg)) continue;
     // Don't replace a register with itself.
     if (NewSuperReg == SuperReg) continue;
+    if (Occupied && !Occupied->available(NewSuperReg))
+      continue;
 
     LLVM_DEBUG(dbgs() << " [" << printReg(NewSuperReg, TRI) << ':');
     RenameMap.clear();
@@ -636,6 +849,10 @@ bool AggressiveAntiDepBreaker::FindSuitableFreeRegisters(
         LLVM_DEBUG(dbgs() << "(no rename)");
         goto next_super_reg;
       }
+
+      auto Bundle = BundleRegUnits.find(Reg);
+      if (Bundle != BundleRegUnits.end() && !Bundle->second.available(NewReg))
+        goto next_super_reg;
 
       // If NewReg is dead and NewReg's most recent def is not before
       // Regs's kill, it's safe to replace Reg with NewReg. We
@@ -766,6 +983,63 @@ unsigned AggressiveAntiDepBreaker::BreakAntiDependencies(
   // from the bottom up, tracking information about liveness as we go
   // to help determine which registers are available.
   unsigned Broken = 0;
+  auto ApplyRename = [&](MCRegister AntiDepReg,
+                         const std::map<MCRegister, MCRegister> &RenameMap,
+                         bool UpdateDebug = true) {
+    LLVM_DEBUG(dbgs() << "\tBreaking anti-dependence edge on "
+                      << printReg(AntiDepReg, TRI) << ":");
+
+    // Handle each group register...
+    for (const auto &P : RenameMap) {
+      MCRegister CurrReg = P.first;
+      MCRegister NewReg = P.second;
+
+      LLVM_DEBUG(dbgs() << " " << printReg(CurrReg, TRI) << "->"
+                        << printReg(NewReg, TRI) << "("
+                        << RegRefs.count(CurrReg) << " refs)");
+
+      // Update the references to the old register CurrReg to
+      // refer to the new register NewReg.
+      for (const auto &Q : make_range(RegRefs.equal_range(CurrReg))) {
+        Q.second.Operand->setReg(NewReg);
+        // If the SU for the instruction being updated has debug
+        // information related to the anti-dependency register, make
+        // sure to update that as well.
+        MachineInstr *Parent = Q.second.Operand->getParent();
+        if (UpdateDebug && MISUnitMap.find(Parent) != MISUnitMap.end())
+          UpdateDbgValues(DbgValues, Parent, AntiDepReg, NewReg);
+      }
+
+      // We just went back in time and modified history; the
+      // liveness information for CurrReg is now inconsistent. Set
+      // the state as if it were dead.
+      State->UnionGroups(NewReg, 0);
+      RegRefs.erase(NewReg);
+      DefIndices[NewReg.id()] = DefIndices[CurrReg.id()];
+      KillIndices[NewReg.id()] = KillIndices[CurrReg.id()];
+
+      State->UnionGroups(CurrReg, 0);
+      RegRefs.erase(CurrReg);
+      DefIndices[CurrReg.id()] = KillIndices[CurrReg.id()];
+      KillIndices[CurrReg.id()] = ~0u;
+      assert(((KillIndices[CurrReg.id()] == ~0u) !=
+              (DefIndices[CurrReg.id()] == ~0u)) &&
+             "Kill and Def maps aren't consistent for AntiDepReg!");
+    }
+
+    ++Broken;
+    LLVM_DEBUG(dbgs() << '\n');
+  };
+
+  struct OutputRename {
+    MCRegister SuperReg;
+    MCRegister ConflictReg;
+    MachineOperand *Def;
+  };
+  std::map<MachineInstr *, SmallVector<OutputRename, 1>> PendingOutputRenames;
+  LiveRegUnits OutputRenamedUnits;
+  if (BreakOutputDeps)
+    OutputRenamedUnits.init(*TRI);
   unsigned Count = InsertPosIndex - 1;
   for (MachineBasicBlock::iterator I = End, E = Begin;
        I != E; --Count) {
@@ -806,14 +1080,18 @@ unsigned AggressiveAntiDepBreaker::BreakAntiDependencies(
       for (const SDep *Edge : Edges) {
         SUnit *NextSU = Edge->getSUnit();
 
-        if ((Edge->getKind() != SDep::Anti) &&
-            (Edge->getKind() != SDep::Output)) continue;
+        if (Edge->getKind() != SDep::Anti)
+          continue;
 
         MCRegister AntiDepReg = Edge->getReg().asMCReg();
         LLVM_DEBUG(dbgs() << "\tAntidep reg: " << printReg(AntiDepReg, TRI));
         assert(AntiDepReg && "Anti-dependence on reg0?");
 
-        if (!MRI.isAllocatable(AntiDepReg)) {
+        if (BreakOutputDeps && !OutputRenamedUnits.available(AntiDepReg)) {
+          // These edges and backward live-range groups were built before
+          // renaming the components of a wider value.
+          continue;
+        } else if (!MRI.isAllocatable(AntiDepReg)) {
           // Don't break anti-dependencies on non-allocatable registers.
           LLVM_DEBUG(dbgs() << " (non-allocatable)\n");
           continue;
@@ -833,7 +1111,9 @@ unsigned AggressiveAntiDepBreaker::BreakAntiDependencies(
           MachineOperand *AntiDepOp =
               MI.findRegisterDefOperand(AntiDepReg, /*TRI=*/nullptr);
           assert(AntiDepOp && "Can't find index for defined register operand");
-          if (!AntiDepOp || AntiDepOp->isImplicit()) {
+          // A bundle header def is implicit. RecordRegReference checks the
+          // corresponding member def before its group can be renamed.
+          if (!AntiDepOp || (AntiDepOp->isImplicit() && !MI.isBundle())) {
             LLVM_DEBUG(dbgs() << " (implicit)\n");
             continue;
           }
@@ -888,54 +1168,84 @@ unsigned AggressiveAntiDepBreaker::BreakAntiDependencies(
 
         // Look for a suitable register to use to break the anti-dependence.
         std::map<MCRegister, MCRegister> RenameMap;
-        if (FindSuitableFreeRegisters(AntiDepReg, GroupIndex, RenameOrder,
-                                      RenameMap)) {
-          LLVM_DEBUG(dbgs() << "\tBreaking anti-dependence edge on "
-                            << printReg(AntiDepReg, TRI) << ":");
-
-          // Handle each group register...
-          for (const auto &P : RenameMap) {
-            MCRegister CurrReg = P.first;
-            MCRegister NewReg = P.second;
-
-            LLVM_DEBUG(dbgs() << " " << printReg(CurrReg, TRI) << "->"
-                              << printReg(NewReg, TRI) << "("
-                              << RegRefs.count(CurrReg) << " refs)");
-
-            // Update the references to the old register CurrReg to
-            // refer to the new register NewReg.
-            for (const auto &Q : make_range(RegRefs.equal_range(CurrReg))) {
-              Q.second.Operand->setReg(NewReg);
-              // If the SU for the instruction being updated has debug
-              // information related to the anti-dependency register, make
-              // sure to update that as well.
-              const SUnit *SU = MISUnitMap[Q.second.Operand->getParent()];
-              if (!SU) continue;
-              UpdateDbgValues(DbgValues, Q.second.Operand->getParent(),
-                              AntiDepReg, NewReg);
-            }
-
-            // We just went back in time and modified history; the
-            // liveness information for CurrReg is now inconsistent. Set
-            // the state as if it were dead.
-            State->UnionGroups(NewReg, 0);
-            RegRefs.erase(NewReg);
-            DefIndices[NewReg.id()] = DefIndices[CurrReg.id()];
-            KillIndices[NewReg.id()] = KillIndices[CurrReg.id()];
-
-            State->UnionGroups(CurrReg, 0);
-            RegRefs.erase(CurrReg);
-            DefIndices[CurrReg.id()] = KillIndices[CurrReg.id()];
-            KillIndices[CurrReg.id()] = ~0u;
-            assert(((KillIndices[CurrReg.id()] == ~0u) !=
-                    (DefIndices[CurrReg.id()] == ~0u)) &&
-                   "Kill and Def maps aren't consistent for AntiDepReg!");
-          }
-
-          ++Broken;
-          LLVM_DEBUG(dbgs() << '\n');
+        if (FindSuitableFreeRegisters(
+                AntiDepReg, GroupIndex, RenameOrder, RenameMap,
+                BreakOutputDeps ? &OutputRenamedUnits : nullptr)) {
+          ApplyRename(AntiDepReg, RenameMap);
         }
       }
+    }
+
+    // WAR can use the current group's references immediately. A WAW on a
+    // subregister may need to wait for earlier definitions of other parts.
+    if (BreakOutputDeps && !MI.isBundled() && !MI.isKill()) {
+      SmallDenseMap<const SUnit *, Register, 4> OutputRegs;
+      SmallDenseMap<MCRegister, std::pair<MachineInstr *, MCRegister>, 4>
+          RenameStarts;
+      LiveRegUnits RawUnits;
+      for (const SDep &Edge : PathSU->Preds) {
+        if (Edge.getKind() != SDep::Output)
+          continue;
+        MCRegister Reg = Edge.getReg().asMCReg();
+        if (!MRI.isAllocatable(Reg) ||
+            (ExcludeRegs && ExcludeRegs->test(Reg.id())) ||
+            PassthruRegs.count(Reg) ||
+            !Edge.getSUnit()->getInstr()->modifiesRegister(Reg, TRI))
+          continue;
+        MachineOperand *Def = MI.findRegisterDefOperand(Reg, /*TRI=*/nullptr);
+        if (!Def || Def->isImplicit() || !Def->isRenamable())
+          continue;
+        if (OutputRegs.empty()) {
+          RawUnits.init(*TRI);
+          for (const SDep &Pred : PathSU->Preds) {
+            if (Pred.getKind() == SDep::Data && Pred.getReg().isPhysical())
+              RawUnits.addReg(Pred.getReg().asMCReg());
+
+            // Keep the output register only when all edges from this
+            // predecessor are output dependencies on that register.
+            Register OutputReg =
+                Pred.getKind() == SDep::Output ? Pred.getReg() : Register();
+            auto [It, Inserted] =
+                OutputRegs.try_emplace(Pred.getSUnit(), OutputReg);
+            if (!Inserted && It->second != OutputReg)
+              It->second = Register();
+          }
+        }
+        if (OutputRegs.lookup(Edge.getSUnit()) != Reg ||
+            !RawUnits.available(Reg))
+          continue;
+
+        // All qualifying edges for a register share the same rename start.
+        auto [It, Inserted] = RenameStarts.try_emplace(Reg);
+        auto &[First, SuperReg] = It->second;
+        if (Inserted)
+          First = findOutputRenameStart(Reg, I, Begin, SuperReg);
+        if (First)
+          PendingOutputRenames[First].push_back({SuperReg, Reg, Def});
+      }
+    }
+
+    if (auto Pending = PendingOutputRenames.find(&MI);
+        Pending != PendingOutputRenames.end()) {
+      for (const OutputRename &Candidate : Pending->second) {
+        if (Candidate.Def->getReg() != Candidate.ConflictReg)
+          continue;
+        LiveRegUnits Occupied(*TRI);
+        if (!checkOutputRename(Candidate.SuperReg, *Candidate.Def, I, End,
+                               Occupied))
+          continue;
+        std::map<MCRegister, MCRegister> RenameMap;
+        if (FindSuitableFreeRegisters(Candidate.SuperReg,
+                                      State->GetGroup(Candidate.SuperReg),
+                                      RenameOrder, RenameMap, &Occupied)) {
+          for (const auto &[OldReg, NewReg] : RenameMap) {
+            OutputRenamedUnits.addReg(OldReg);
+            OutputRenamedUnits.addReg(NewReg);
+          }
+          ApplyRename(Candidate.ConflictReg, RenameMap, /*UpdateDebug=*/false);
+        }
+      }
+      PendingOutputRenames.erase(Pending);
     }
 
     ScanInstruction(MI, Count);
@@ -946,6 +1256,8 @@ unsigned AggressiveAntiDepBreaker::BreakAntiDependencies(
 
 AntiDepBreaker *llvm::createAggressiveAntiDepBreaker(
     MachineFunction &MFi, const RegisterClassInfo &RCI,
-    TargetSubtargetInfo::RegClassVector &CriticalPathRCs) {
-  return new AggressiveAntiDepBreaker(MFi, RCI, CriticalPathRCs);
+    TargetSubtargetInfo::RegClassVector &CriticalPathRCs,
+    bool BreakOutputDeps) {
+  return new AggressiveAntiDepBreaker(MFi, RCI, CriticalPathRCs,
+                                      BreakOutputDeps);
 }
