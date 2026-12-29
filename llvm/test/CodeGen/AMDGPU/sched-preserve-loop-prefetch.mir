@@ -1,14 +1,14 @@
 # RUN: sed '/; resource-only$/d' %s > %t.mir
-# RUN: llc -mtriple=amdgpu9.50-amd-amdhsa -mcpu=gfx950 -run-pass=machine-scheduler -verify-machineinstrs %t.mir -o - | FileCheck %s --check-prefix=LATE
-# RUN: llc -mtriple=amdgpu9.50-amd-amdhsa -mcpu=gfx950 -run-pass=machine-scheduler -verify-machineinstrs -amdgpu-preserve-loop-prefetch %t.mir -o - | FileCheck %s --check-prefix=EARLY
-# RUN: llc -mtriple=amdgpu9.50-amd-amdhsa -mcpu=gfx950 -run-pass=machine-scheduler -verify-machineinstrs %s -o %t.resource.off.mir
+# RUN: llc -mtriple=amdgpu9.50-amd-amdhsa -mcpu=gfx950 -run-pass=machine-scheduler -verify-machineinstrs -amdgpu-preserve-loop-prefetch=false %t.mir -o - | FileCheck %s --check-prefix=LATE
+# RUN: llc -mtriple=amdgpu9.50-amd-amdhsa -mcpu=gfx950 -run-pass=machine-scheduler -verify-machineinstrs %t.mir -o - | FileCheck %s --check-prefix=EARLY
+# RUN: llc -mtriple=amdgpu9.50-amd-amdhsa -mcpu=gfx950 -run-pass=machine-scheduler -verify-machineinstrs -amdgpu-preserve-loop-prefetch=false %s -o %t.resource.off.mir
 # RUN: llc -mtriple=amdgpu9.50-amd-amdhsa -mcpu=gfx950 -run-pass=machine-scheduler -verify-machineinstrs -amdgpu-preserve-loop-prefetch -amdgpu-trace-prefetch-schedule %s -o %t.resource.on.mir 2>&1 | FileCheck %s --check-prefix=RESOURCE
 # RUN: diff %t.resource.off.mir %t.resource.on.mir
 
 # The incoming loop schedule sends index and cache loads before converting
 # the previous iteration's cache data. The MaxOccupancy candidate defers
 # those loads, shortening the time until their next-iteration use. The
-# opt-in acceptance keeps the earlier loads when that costs no resources.
+# prefetch acceptance keeps the earlier loads when that costs no resources.
 # The resource-only live-outs raise original vector pressure and give the
 # candidate a register-block benefit, so its original acceptance wins.
 

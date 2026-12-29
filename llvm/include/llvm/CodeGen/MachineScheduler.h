@@ -121,8 +121,10 @@ enum Direction : unsigned {
 
 /// Returns -misched-prera-direction.
 LLVM_ABI MISched::Direction getPreRADirection(const MachineFunction &MF);
-/// Returns -misched-postra-break-antideps.
-LLVM_ABI TargetSubtargetInfo::AntiDepBreakMode getPostRABreakAntiDeps();
+/// Returns -misched-postra-break-antideps, or DefaultMode if unspecified.
+LLVM_ABI TargetSubtargetInfo::AntiDepBreakMode
+getPostRABreakAntiDeps(TargetSubtargetInfo::AntiDepBreakMode DefaultMode =
+                           TargetSubtargetInfo::ANTIDEP_NONE);
 /// Returns whether -verify-misched is set.
 LLVM_ABI bool shouldVerifyScheduling(const MachineFunction &MF);
 /// Return -misched-print-dags, which is false in a build without assertions.

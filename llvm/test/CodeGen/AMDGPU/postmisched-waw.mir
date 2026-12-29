@@ -1,8 +1,8 @@
 # RUN: llc -mtriple=amdgpu9.50-amd-amdhsa -run-pass=post-mi-sched \
-# RUN:   -misched-postra-break-antideps=all -verify-machineinstrs %s -o - \
-# RUN:   | FileCheck %s
+# RUN:   -verify-machineinstrs %s -o - | FileCheck %s
 # RUN: llc -mtriple=amdgpu9.50-amd-amdhsa -run-pass=post-mi-sched \
-# RUN:   -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=NO-WAW
+# RUN:   -misched-postra-break-antideps=none -verify-machineinstrs %s -o - \
+# RUN:   | FileCheck %s --check-prefix=NO-WAW
 # RUN: llc -mtriple=amdgpu9.50-amd-amdhsa -run-pass=post-RA-sched \
 # RUN:   -post-RA-scheduler -break-anti-dependencies=all -verify-machineinstrs %s \
 # RUN:   -o - | FileCheck %s --check-prefix=NO-WAW

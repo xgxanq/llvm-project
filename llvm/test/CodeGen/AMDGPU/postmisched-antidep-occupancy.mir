@@ -1,6 +1,5 @@
 # RUN: llc -mtriple=amdgpu9.50-amd-amdhsa -run-pass=post-mi-sched \
-# RUN:   -misched-postra-break-antideps=all -verify-machineinstrs %s -o - \
-# RUN:   | FileCheck %s
+# RUN:   -verify-machineinstrs %s -o - | FileCheck %s
 
 # The same WAW is eligible only in the function with one computed wave.
 # CHECK-LABEL: name: one_wave

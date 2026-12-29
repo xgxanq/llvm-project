@@ -53,7 +53,7 @@ static cl::opt<bool> TracePrefetchSchedule(
     cl::desc("Compare VMEM dependency timing before and after scheduling"));
 
 static cl::opt<bool> PreserveLoopPrefetch(
-    "amdgpu-preserve-loop-prefetch", cl::Hidden,
+    "amdgpu-preserve-loop-prefetch", cl::Hidden, cl::init(true),
     cl::desc(
         "Prefer keeping early dependent VMEM loads in single-block loops"));
 
@@ -2607,11 +2607,12 @@ static bool hasIGLPInstrs(ScheduleDAGInstrs *DAG) {
 GCNPostScheduleDAGMILive::GCNPostScheduleDAGMILive(
     MachineSchedContext *C, std::unique_ptr<MachineSchedStrategy> S,
     bool RemoveKillFlags)
-    : ScheduleDAGMI(C, std::move(S), RemoveKillFlags,
-                    C->MF->getInfo<SIMachineFunctionInfo>()->getOccupancy() == 1
-                        ? getPostRABreakAntiDeps()
-                        : TargetSubtargetInfo::ANTIDEP_NONE,
-                    /*BreakOutputDeps=*/true) {}
+    : ScheduleDAGMI(
+          C, std::move(S), RemoveKillFlags,
+          C->MF->getInfo<SIMachineFunctionInfo>()->getOccupancy() == 1
+              ? getPostRABreakAntiDeps(TargetSubtargetInfo::ANTIDEP_ALL)
+              : TargetSubtargetInfo::ANTIDEP_NONE,
+          /*BreakOutputDeps=*/true) {}
 
 void GCNPostScheduleDAGMILive::schedule() {
   HasIGLPInstrs = hasIGLPInstrs(this);

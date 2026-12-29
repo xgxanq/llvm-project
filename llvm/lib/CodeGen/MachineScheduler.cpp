@@ -192,8 +192,11 @@ static cl::opt<TargetSubtargetInfo::AntiDepBreakMode> PostRABreakAntiDeps(
 MISched::Direction llvm::getPreRADirection(const MachineFunction &MF) {
   return getCodeGenOptions(MF).misched_prera_direction;
 }
-TargetSubtargetInfo::AntiDepBreakMode llvm::getPostRABreakAntiDeps() {
-  return PostRABreakAntiDeps;
+TargetSubtargetInfo::AntiDepBreakMode llvm::getPostRABreakAntiDeps(
+    TargetSubtargetInfo::AntiDepBreakMode DefaultMode) {
+  return PostRABreakAntiDeps.getNumOccurrences()
+             ? PostRABreakAntiDeps.getValue()
+             : DefaultMode;
 }
 bool llvm::shouldVerifyScheduling(const MachineFunction &MF) {
   return getCodeGenOptions(MF).verify_misched;

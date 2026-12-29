@@ -1,4 +1,4 @@
-# RUN: llc -mtriple=amdgpu9.50-amd-amdhsa -mcpu=gfx950 -run-pass=machine-scheduler -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=DEFAULT
+# RUN: llc -mtriple=amdgpu9.50-amd-amdhsa -mcpu=gfx950 -run-pass=machine-scheduler -verify-machineinstrs -amdgpu-preserve-loop-prefetch=false %s -o - | FileCheck %s --check-prefix=DEFAULT
 # RUN: llc -mtriple=amdgpu9.50-amd-amdhsa -mcpu=gfx950 -run-pass=machine-scheduler -verify-machineinstrs -amdgpu-preserve-loop-prefetch -amdgpu-trace-prefetch-schedule %s -o %t 2>&1 | FileCheck %s --check-prefix=TRACE
 # RUN: FileCheck %s --check-prefix=PRESERVE < %t
 
