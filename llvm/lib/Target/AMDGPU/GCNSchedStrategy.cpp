@@ -1505,6 +1505,16 @@ void UnclusteredHighRPStage::finalizeGCNSchedStage() {
   GCNSchedStage::finalizeGCNSchedStage();
 }
 
+void GCNSchedStage::BankedPressure::update(const GCNRegPressure &RP,
+                                           unsigned ArchLimit,
+                                           unsigned AccLimit) {
+  auto [ArchNum, AccNum] = RP.getBankedVGPRNum(ArchLimit, AccLimit);
+  Arch = std::max(Arch, ArchNum);
+  Acc = std::max(Acc, AccNum);
+  Unified = std::max(Unified,
+                     GCNRegPressure::getBankedUnifiedVGPRNum(ArchNum, AccNum));
+}
+
 bool GCNSchedStage::initGCNRegion() {
   // Skip empty scheduling region.
   if (DAG.begin() == DAG.end())
@@ -1661,6 +1671,10 @@ void PreRARematStage::finalizeGCNRegion() {
   }
 }
 
+static auto getScheduledOrder(const GCNScheduleDAGMILive &DAG) {
+  return map_range(DAG, [&DAG](MachineInstr &MI) { return DAG.getSUnit(&MI); });
+}
+
 void GCNSchedStage::checkScheduling() {
   // The maximum number of arch VGPR on non-unified register file, or the
   // maximum VGPR + AGPR in the unified register file case.
@@ -1675,19 +1689,12 @@ void GCNSchedStage::checkScheduling() {
   bool AVGPRBanking = ST.getCLOpts().avgpr_banking;
   unsigned ArchVGPRBankLimit, AGPRBankLimit;
   std::tie(ArchVGPRBankLimit, AGPRBankLimit) = S.getBankLimits();
-  unsigned BankedArchVGPRPeak = 0, BankedAGPRPeak = 0, BankedUnifiedPeak = 0;
+  BankedPressure BankedPressureAfter;
   std::function<void(const GCNRegPressure &)> TrackBankedPeaks;
-  if (AVGPRBanking) {
+  if (AVGPRBanking)
     TrackBankedPeaks = [&](const GCNRegPressure &RP) {
-      auto [ArchNum, AccNum] =
-          RP.getBankedVGPRNum(ArchVGPRBankLimit, AGPRBankLimit);
-      BankedArchVGPRPeak = std::max(BankedArchVGPRPeak, ArchNum);
-      BankedAGPRPeak = std::max(BankedAGPRPeak, AccNum);
-      BankedUnifiedPeak =
-          std::max(BankedUnifiedPeak,
-                   GCNRegPressure::getBankedUnifiedVGPRNum(ArchNum, AccNum));
+      BankedPressureAfter.update(RP, ArchVGPRBankLimit, AGPRBankLimit);
     };
-  }
 
   // Check the results of scheduling.
   PressureAfter = DAG.getRealRegPressure(RegionIdx, TrackBankedPeaks);
@@ -1695,9 +1702,27 @@ void GCNSchedStage::checkScheduling() {
   LLVM_DEBUG(dbgs() << "Pressure after scheduling: " << print(PressureAfter));
   LLVM_DEBUG(dbgs() << "Region: " << RegionIdx << ".\n");
 
-  unsigned DynamicVGPRBlockSize = DAG.MFI.getDynamicVGPRBlockSize();
+  unsigned DynamicVGPRBlockSize = MFI.getDynamicVGPRBlockSize();
+  unsigned TargetOccupancy =
+      std::min(S.getTargetOccupancy(), DAG.getMaxOccupancy());
+  auto GetWaves = [&](const GCNRegPressure &RP) {
+    return std::min(TargetOccupancy, RP.getOccupancy(ST, DynamicVGPRBlockSize));
+  };
 
   bool UnifiedVGPRFile = ST.hasGFX90AInsts();
+  auto ExceedsLimits = [&](const GCNRegPressure &RP,
+                           const BankedPressure &Banked) {
+    bool BankExcess = AVGPRBanking ? Banked.Arch > ArchVGPRBankLimit ||
+                                         Banked.Acc > AGPRBankLimit
+                                   : RP.getArchVGPRNum() > MaxArchVGPRs ||
+                                         RP.getAGPRNum() > MaxArchVGPRs;
+    unsigned VGPRNum = AVGPRBanking && UnifiedVGPRFile
+                           ? Banked.Unified
+                           : RP.getVGPRNum(UnifiedVGPRFile);
+    return VGPRNum > MaxVGPRs || BankExcess ||
+           RP.getSGPRNum() > ST.getMaxNumSGPRs(MF);
+  };
+
   unsigned VectorCriticalLimit =
       UnifiedVGPRFile ? S.UnifiedVGPRCriticalLimit : S.VGPRCriticalLimit;
   // Fitting the combined occupancy budget does not rule out spilling in one
@@ -1714,12 +1739,8 @@ void GCNSchedStage::checkScheduling() {
     return;
   }
 
-  unsigned TargetOccupancy =
-      std::min(S.getTargetOccupancy(), DAG.getMaxOccupancy());
-  unsigned WavesAfter = std::min(
-      TargetOccupancy, PressureAfter.getOccupancy(ST, DynamicVGPRBlockSize));
-  unsigned WavesBefore = std::min(
-      TargetOccupancy, PressureBefore.getOccupancy(ST, DynamicVGPRBlockSize));
+  unsigned WavesBefore = GetWaves(PressureBefore);
+  unsigned WavesAfter = GetWaves(PressureAfter);
   LLVM_DEBUG(dbgs() << "Occupancy before scheduling: " << WavesBefore
                     << ", after " << WavesAfter << ".\n");
 
@@ -1744,19 +1765,8 @@ void GCNSchedStage::checkScheduling() {
     LLVM_DEBUG(dbgs() << "Occupancy lowered for the function to "
                       << DAG.MinOccupancy << ".\n");
   }
-  unsigned MaxSGPRs = ST.getMaxNumSGPRs(MF);
 
-  bool BankExcess = AVGPRBanking
-                        ? BankedArchVGPRPeak > ArchVGPRBankLimit ||
-                              BankedAGPRPeak > AGPRBankLimit
-                        : PressureAfter.getArchVGPRNum() > MaxArchVGPRs ||
-                              PressureAfter.getAGPRNum() > MaxArchVGPRs;
-
-  unsigned VGPRNum = AVGPRBanking && UnifiedVGPRFile
-                         ? BankedUnifiedPeak
-                         : PressureAfter.getVGPRNum(UnifiedVGPRFile);
-  if (VGPRNum > MaxVGPRs || BankExcess ||
-      PressureAfter.getSGPRNum() > MaxSGPRs) {
+  if (ExceedsLimits(PressureAfter, BankedPressureAfter)) {
     DAG.RegionsWithHighRP[RegionIdx] = true;
     DAG.RegionsWithExcessRP[RegionIdx] = true;
   }
@@ -1769,23 +1779,6 @@ void GCNSchedStage::checkScheduling() {
   } else {
     DAG.Pressure[RegionIdx] = PressureAfter;
   }
-}
-
-unsigned
-GCNSchedStage::computeSUnitReadyCycle(const SUnit &SU, unsigned CurrCycle,
-                                      DenseMap<unsigned, unsigned> &ReadyCycles,
-                                      const TargetSchedModel &SM) {
-  unsigned ReadyCycle = CurrCycle;
-  for (auto &D : SU.Preds) {
-    if (D.isAssignedRegDep()) {
-      MachineInstr *DefMI = D.getSUnit()->getInstr();
-      unsigned Latency = SM.computeInstrLatency(DefMI);
-      unsigned DefReady = ReadyCycles[DAG.getSUnit(DefMI)->NodeNum];
-      ReadyCycle = std::max(ReadyCycle, DefReady + Latency);
-    }
-  }
-  ReadyCycles[SU.NodeNum] = ReadyCycle;
-  return ReadyCycle;
 }
 
 #ifndef NDEBUG
@@ -1816,24 +1809,34 @@ static void printScheduleModel(std::set<std::pair<MachineInstr *, unsigned>,
 }
 #endif
 
-ScheduleMetrics
-GCNSchedStage::getScheduleMetrics(const std::vector<SUnit> &InputSchedule) {
+template <typename ScheduleT>
+static ScheduleMetrics
+evaluateSchedule(ScheduleT &&Order, const TargetSchedModel &Model,
+                 DenseMap<unsigned, unsigned> &ReadyCycles) {
 #ifndef NDEBUG
   std::set<std::pair<MachineInstr *, unsigned>, EarlierIssuingCycle>
       ReadyCyclesSorted;
 #endif
-  const TargetSchedModel &SM = ST.getInstrInfo()->getSchedModel();
   unsigned SumBubbles = 0;
-  DenseMap<unsigned, unsigned> ReadyCycles;
   unsigned CurrCycle = 0;
-  for (auto &SU : InputSchedule) {
-    unsigned ReadyCycle =
-        computeSUnitReadyCycle(SU, CurrCycle, ReadyCycles, SM);
+  for (const SUnit *SU : Order) {
+    if (!SU)
+      continue;
+    unsigned ReadyCycle = CurrCycle;
+    for (const SDep &Dep : SU->Preds) {
+      const SUnit *Def = Dep.getSUnit();
+      if (!Dep.isAssignedRegDep() || Def->isBoundaryNode())
+        continue;
+      unsigned Latency = Model.computeInstrLatency(Def->getInstr());
+      ReadyCycle = std::max(ReadyCycle, ReadyCycles[Def->NodeNum] + Latency);
+    }
+    ReadyCycles[SU->NodeNum] = ReadyCycle;
     SumBubbles += ReadyCycle - CurrCycle;
 #ifndef NDEBUG
-    ReadyCyclesSorted.insert(std::make_pair(SU.getInstr(), ReadyCycle));
+    LLVM_DEBUG(
+        ReadyCyclesSorted.insert(std::make_pair(SU->getInstr(), ReadyCycle)));
 #endif
-    CurrCycle = ++ReadyCycle;
+    CurrCycle = ReadyCycle + 1;
   }
 #ifndef NDEBUG
   LLVM_DEBUG(
@@ -1850,39 +1853,17 @@ GCNSchedStage::getScheduleMetrics(const std::vector<SUnit> &InputSchedule) {
 }
 
 ScheduleMetrics
-GCNSchedStage::getScheduleMetrics(const GCNScheduleDAGMILive &DAG) {
-#ifndef NDEBUG
-  std::set<std::pair<MachineInstr *, unsigned>, EarlierIssuingCycle>
-      ReadyCyclesSorted;
-#endif
-  const TargetSchedModel &SM = ST.getInstrInfo()->getSchedModel();
-  unsigned SumBubbles = 0;
+GCNSchedStage::getScheduleMetrics(const std::vector<SUnit> &InputSchedule) {
   DenseMap<unsigned, unsigned> ReadyCycles;
-  unsigned CurrCycle = 0;
-  for (auto &MI : DAG) {
-    SUnit *SU = DAG.getSUnit(&MI);
-    if (!SU)
-      continue;
-    unsigned ReadyCycle =
-        computeSUnitReadyCycle(*SU, CurrCycle, ReadyCycles, SM);
-    SumBubbles += ReadyCycle - CurrCycle;
-#ifndef NDEBUG
-    ReadyCyclesSorted.insert(std::make_pair(SU->getInstr(), ReadyCycle));
-#endif
-    CurrCycle = ++ReadyCycle;
-  }
-#ifndef NDEBUG
-  LLVM_DEBUG(
-      printScheduleModel(ReadyCyclesSorted);
-      dbgs() << "\n\t"
-             << "Metric: "
-             << (SumBubbles
-                     ? (SumBubbles * ScheduleMetrics::ScaleFactor) / CurrCycle
-                     : 1)
-             << "\n\n");
-#endif
+  return evaluateSchedule(make_pointer_range(InputSchedule),
+                          ST.getInstrInfo()->getSchedModel(), ReadyCycles);
+}
 
-  return ScheduleMetrics(CurrCycle, SumBubbles);
+ScheduleMetrics
+GCNSchedStage::getScheduleMetrics(const GCNScheduleDAGMILive &DAG) {
+  DenseMap<unsigned, unsigned> ReadyCycles;
+  return evaluateSchedule(getScheduledOrder(DAG),
+                          ST.getInstrInfo()->getSchedModel(), ReadyCycles);
 }
 
 bool GCNSchedStage::shouldRevertScheduling(unsigned WavesAfter) {

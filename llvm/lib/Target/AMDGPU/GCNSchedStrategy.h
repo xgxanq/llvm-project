@@ -390,6 +390,15 @@ public:
 // GCNSchedStrategy applies multiple scheduling stages to a function.
 class GCNSchedStage {
 protected:
+  struct BankedPressure {
+    unsigned Arch = 0;
+    unsigned Acc = 0;
+    unsigned Unified = 0;
+
+    void update(const GCNRegPressure &RP, unsigned ArchLimit,
+                unsigned AccLimit);
+  };
+
   GCNScheduleDAGMILive &DAG;
 
   GCNSchedStrategy &S;
@@ -445,9 +454,6 @@ public:
   // computes the given schedule virtual execution time in clocks
   ScheduleMetrics getScheduleMetrics(const std::vector<SUnit> &InputSchedule);
   ScheduleMetrics getScheduleMetrics(const GCNScheduleDAGMILive &DAG);
-  unsigned computeSUnitReadyCycle(const SUnit &SU, unsigned CurrCycle,
-                                  DenseMap<unsigned, unsigned> &ReadyCycles,
-                                  const TargetSchedModel &SM);
 
   // Returns true if scheduling should be reverted.
   virtual bool shouldRevertScheduling(unsigned WavesAfter);
